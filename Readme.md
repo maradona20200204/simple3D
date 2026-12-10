@@ -27,14 +27,14 @@ This is a vibe coding project. Most work used GPT-6 Sol (mild mode); hard debugg
 在本目录执行：
 
 ```powershell
-python3 inferdepthnet.py "test/paifang.jpg[glb;obj;stl]#test/strongman.png[glb]"
+python3 inferdepthnet.py "test/dinosaur.png[glb;obj;stl]#test/strongman.png[glb]"
 ```
 
 输入项用 `#` 分隔，既可以是图像文件，也可以是文件夹。文件夹会递归扫描。每项末尾可写 `[格式|减面百分比|bilateral]`，各项顺序不限；例如 `[obj;stl|70|nonbilateral]`。默认格式为 GLB，默认不减面，默认启用 bilateral。减面使用 QEM；`25` 与 `25%` 都表示减少约 25% 的三角面。`nonbilateral` 只关闭该输入项的双边平滑。
 
 ```powershell
 python3 inferdepthnet.py "test" --epoch -1 --resolution -1
-python3 inferdepthnet.py "test/paifang.jpg[glb]" --showmask -o output
+python3 inferdepthnet.py "test/dinosaur.png[glb]" --showmask -o output
 python3 inferdepthnet.py "test" --no-skip-generated-files
 ```
 
@@ -48,13 +48,13 @@ python3 inferdepthnet.py "test" --no-skip-generated-files
 
 ## 示例图
 
-牌坊输入图：
+恐龙输入图：
 
-![牌坊输入](test/paifang.jpg)
+![恐龙输入](test/dinosaur.png)
 
-牌坊推理预览（epoch 144，未减面）：
+恐龙推理预览（epoch 144，未减面）：
 
-![牌坊推理预览](test/paifang.pretrained_small_epoch144.1024.brnet.bilateral.inferred.jpg)
+![恐龙推理预览](test/dinosaur.pretrained_small_epoch144.1024.brnet.bilateral.inferred.jpg)
 
 strongman 输入图：
 
