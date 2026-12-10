@@ -2,13 +2,17 @@
 
 此目录保留 SdfNet 的 **small 模型推理代码**、`test/` 示例，以及一份最新的 small checkpoint。使用系统的 `python3` 环境运行，不需要 Blender。
 
+## TODO
+
+- [ ] Upload model to Hugging Face.
+
 ## 文件
 
 - `inferdepthnet.py`：命令行入口、批量扫描、网格过滤和导出。
 - `model.py`：small 深度网络的推理结构。
 - `geometry.py`：相机、深度反投影及 JPG 预览渲染。
 - `checkpoints_depth_fullres/`：small 权重；`.pth` 已加入 `.gitignore`，克隆仓库时需单独复制。
-- `test/`：示例输入和已有推理结果。示意图中的结果来自较早的 epoch，并非迁入权重的输出。
+- `test/`：示例输入和已有推理结果。下方示意图使用 epoch 144 权重生成。
 
 ## 环境
 
@@ -44,14 +48,14 @@ python3 inferdepthnet.py "test" --no-skip-generated-files
 
 ![牌坊输入](test/paifang.jpg)
 
-牌坊推理预览（历史 epoch 138）：
+牌坊推理预览（epoch 144）：
 
-![牌坊推理预览](test/paifang.pretrained_small_epoch138.1024.brnet.bilateral.reduce25.inferred.jpg)
+![牌坊推理预览](test/paifang.pretrained_small_epoch144.1024.brnet.bilateral.reduce25.inferred.jpg)
 
 girl 输入图：
 
 ![girl 输入](test/girl.jpg)
 
-girl 推理预览（历史 epoch 138）：
+girl 推理预览（epoch 144）：
 
-![girl 推理预览](test/girl.pretrained_small_epoch138.brnet.bilateral.reduce25.inferred.jpg)
+![girl 推理预览](test/girl.pretrained_small_epoch144.brnet.bilateral.reduce25.inferred.jpg)
