@@ -2,9 +2,13 @@
 
 此目录保留 SdfNet 的 **small 模型推理代码**、`test/` 示例，以及一份最新的 small checkpoint。使用系统的 `python3` 环境运行，不需要 Blender。
 
-## TODO
+## Scheduled
 
-- [ ] Upload model to Hugging Face.
+- Upload model to Hugging Face — Friday, 11 December 2026.
+
+## Development
+
+This is a vibe coding project. Most work used GPT-6 Sol (mild mode); hard debugging used GPT-6.2 Astra High.
 
 ## 文件
 
