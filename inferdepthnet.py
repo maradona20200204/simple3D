@@ -1,0 +1,468 @@
+"""Infer depth and ray hits with a pretrained-v2 checkpoint, then export a mesh and JPG preview.
+
+Usage: python3 inferdepthnet.py "test/angle90.jpg[obj|70]#test/girl.jpg[obj;stl|nonbilateral]"
+       python3 inferdepthnet.py "test/paifang.jpg[glb;stl;obj|30%]" --showmask
+"""
+import argparse
+import math
+import traceback
+from collections import Counter
+from functools import lru_cache
+from pathlib import Path
+import numpy as np
+from PIL import Image
+import torch
+from torch.nn import functional as F
+from model import PretrainedDepthNet as SmallDepthNet
+
+CHECKPOINT_FOLDER = Path(__file__).resolve().with_name("checkpoints_depth_fullres")
+RESOLUTIONS = (256, 512, 1024)
+MESH_TYPES = ("glb", "stl", "obj")
+IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".bmp", ".webp", ".tif", ".tiff"}
+
+
+def is_generated_image(path):
+    name = path.name.lower()
+    return name.endswith(".inferred.jpg") or name.endswith(".inferred.mask.png")
+
+
+class InsufficientForegroundError(ValueError):
+    """Expected empty or unusable foreground; skip this image."""
+
+
+def parse_input_entry(value):
+    raw = value.strip().strip('"')
+    options = {"mesh_types": ("glb",), "reduce": 0.0, "bilateral": True}
+    if raw.endswith("]") and "[" in raw:
+        raw, option_text = raw.rsplit("[", 1)
+        seen = set()
+        for part in option_text[:-1].split("|"):
+            part = part.strip().lower()
+            if part in ("bilateral", "nonbilateral"):
+                category = "bilateral"
+                options[category] = part == "bilateral"
+            elif part in MESH_TYPES or ";" in part:
+                category = "mesh_types"
+                try:
+                    options[category] = parse_mesh_types(part)
+                except argparse.ArgumentTypeError as exc:
+                    raise ValueError(f"invalid options in {value}: {exc}") from exc
+            else:
+                category = "reduce"
+                try:
+                    options[category] = parse_reduce(part)
+                except argparse.ArgumentTypeError as exc:
+                    raise ValueError(f"invalid options in {value}: {exc}") from exc
+            if category in seen:
+                raise ValueError(f"duplicate {category} option in {value}")
+            seen.add(category)
+    if not raw:
+        raise ValueError("input path is empty")
+    return Path(raw), options
+
+
+def collect_images(value, skip_generated_files=True):
+    raw_entries = [part for part in value.split("#") if part.strip()]
+    if not raw_entries:
+        raise ValueError("no input files or folders were supplied")
+    found = []
+    suffix_counts = Counter()
+    file_count = 0
+    verified = {}
+
+    def add_file(path, options):
+        nonlocal file_count
+        file_count += 1
+        suffix = path.suffix.lower()
+        if suffix not in IMAGE_SUFFIXES:
+            return
+        if skip_generated_files and is_generated_image(path):
+            return
+        key = str(path.resolve()).casefold()
+        if key not in verified:
+            try:
+                with Image.open(path) as image:
+                    image.verify()
+                verified[key] = True
+            except (OSError, ValueError, SyntaxError, EOFError):
+                verified[key] = False
+        if verified[key]:
+            suffix_counts[suffix] += 1
+            found.append((path, options))
+
+    for raw_entry in raw_entries:
+        try:
+            entry, options = parse_input_entry(raw_entry)
+        except ValueError:
+            continue
+        if entry.is_dir():
+            for path in sorted(entry.rglob("*")):
+                if path.is_file():
+                    add_file(path, options)
+        elif entry.is_file():
+            add_file(entry, options)
+    unique_by_path = {}
+    for path, options in found:
+        unique_by_path.setdefault(str(path.resolve()).casefold(), (path, options))
+    unique = list(unique_by_path.values())
+    return file_count, len(found), unique, suffix_counts
+
+
+def print_input_summary(file_count, image_count, images, suffix_counts):
+    print(f"Files scanned: {file_count:,} | valid images: {image_count:,} | "
+          f"unique image paths: {len(images):,}", flush=True)
+    print("Statistics of valid images")
+    print(f"{'Suffix':<12} {'COUNT(1)':>10}")
+    print(f"{'-' * 12} {'-' * 10}")
+    for suffix, count in sorted(suffix_counts.items()):
+        print(f"{suffix:<12} {count:>10,}")
+    print(flush=True)
+
+
+def parse_mesh_types(value):
+    types = tuple(part.strip().lower() for part in value.split(";"))
+    if not types or any(part not in MESH_TYPES for part in types):
+        raise argparse.ArgumentTypeError("mesh type must contain glb, stl, or obj separated by semicolons")
+    return tuple(dict.fromkeys(types))
+
+
+def parse_reduce(value):
+    try:
+        percent = float(value.strip().removesuffix("%"))
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("reduce must be a percentage from 0 to less than 100") from exc
+    if not math.isfinite(percent) or not 0 <= percent < 100:
+        raise argparse.ArgumentTypeError("reduce must be a percentage from 0 to less than 100")
+    return percent
+
+
+def select_resolution(image_size, requested):
+    if requested == -1:
+        longest_side = max(image_size)
+        return min(RESOLUTIONS, key=lambda value: (abs(value - longest_side), value))
+    if requested not in RESOLUTIONS:
+        raise ValueError("resolution must be -1, 256, 512, or 1024")
+    return requested
+
+
+def find_checkpoint(epoch):
+    prefix = "pretrained_small_epoch"
+    if epoch != -1:
+        return CHECKPOINT_FOLDER / f"{prefix}{epoch}.pth"
+    paths = [path for path in CHECKPOINT_FOLDER.glob(f"{prefix}*.pth")
+             if path.stem.removeprefix(prefix).isdigit()]
+    return (max(paths, key=lambda path: int(path.stem.removeprefix(prefix)))
+            if paths else None)
+
+
+def bilateral_smooth_mesh(mesh, iterations=2):
+    """Smooth vertices along their normals using spatial and height weights.
+
+    Connectivity and boundary vertices remain unchanged. Distant neighbors
+    across a depth jump receive very small weights.
+    """
+    if len(mesh.faces) == 0:
+        return mesh
+    edges, edge_counts = np.unique(mesh.edges_sorted, axis=0, return_counts=True)
+    boundary = np.zeros(len(mesh.vertices), dtype=bool)
+    boundary[edges[edge_counts == 1].ravel()] = True
+    source = np.concatenate((edges[:, 0], edges[:, 1]))
+    target = np.concatenate((edges[:, 1], edges[:, 0]))
+    vertices = np.asarray(mesh.vertices, dtype=np.float64).copy()
+    edge_lengths = np.linalg.norm(vertices[edges[:, 0]] - vertices[edges[:, 1]], axis=1)
+    sigma_spatial = max(2.0 * float(np.median(edge_lengths)), 1e-8)
+    for _ in range(iterations):
+        mesh.vertices = vertices
+        normals = np.asarray(mesh.vertex_normals, dtype=np.float64)
+        displacement = vertices[target] - vertices[source]
+        height = np.einsum("ij,ij->i", displacement, normals[source])
+        sigma_height = max(2.0 * float(np.median(np.abs(height))),
+                           0.05 * sigma_spatial)
+        weights = np.exp(-np.einsum("ij,ij->i", displacement, displacement)
+                         / (2 * sigma_spatial ** 2)
+                         - height ** 2 / (2 * sigma_height ** 2))
+        numerator = np.bincount(source, weights=weights * height,
+                                minlength=len(vertices))
+        denominator = np.bincount(source, weights=weights,
+                                  minlength=len(vertices))
+        update = numerator / np.maximum(denominator, 1e-12)
+        vertices[~boundary] += update[~boundary, None] * normals[~boundary]
+    mesh.vertices = vertices
+    return mesh
+
+
+def remove_discontinuity_faces(mesh, max_edge_length=None):
+    """Remove grid triangles that bridge a large 3D depth discontinuity."""
+    if len(mesh.faces) == 0:
+        return mesh, 0, max_edge_length
+    vertices = np.asarray(mesh.vertices, dtype=np.float64)
+    if max_edge_length is None:
+        edges = mesh.edges_unique
+        lengths = np.linalg.norm(vertices[edges[:, 0]] - vertices[edges[:, 1]], axis=1)
+        max_edge_length = 8.0 * float(np.median(lengths))
+    faces = np.asarray(mesh.faces)
+    edge_lengths = np.stack((
+        np.linalg.norm(vertices[faces[:, 0]] - vertices[faces[:, 1]], axis=1),
+        np.linalg.norm(vertices[faces[:, 1]] - vertices[faces[:, 2]], axis=1),
+        np.linalg.norm(vertices[faces[:, 2]] - vertices[faces[:, 0]], axis=1),
+    ), axis=1)
+    keep = np.all(np.isfinite(edge_lengths) & (edge_lengths <= max_edge_length), axis=1)
+    removed = int(np.count_nonzero(~keep))
+    if removed:
+        mesh.update_faces(keep)
+    return mesh, removed, max_edge_length
+
+
+def fit_boundary_to_brnet_contour(mesh, valid_pixels, probability, transform, fov):
+    """Move mesh boundary rays onto BiRefNet's 0.5 marching-squares contour."""
+    from scipy.spatial import cKDTree
+    from skimage.measure import find_contours
+    from geometry import intrinsics
+
+    contours = find_contours(probability, 0.5)
+    if not contours:
+        return 0
+    contour_xy = np.concatenate([part[:, ::-1] for part in contours if len(part) > 1])
+    edges, counts = np.unique(mesh.edges_sorted, axis=0, return_counts=True)
+    boundary_ids = np.unique(edges[counts == 1])
+    pixel_yx = np.argwhere(valid_pixels)
+    if len(pixel_yx) != len(mesh.vertices):
+        raise ValueError("mesh vertices no longer match the valid depth pixels")
+    distance, nearest = cKDTree(contour_xy).query(pixel_yx[boundary_ids, ::-1])
+    nearby = distance <= 1.5
+    ids = boundary_ids[nearby]
+    if len(ids) == 0:
+        return 0
+    xy = contour_xy[nearest[nearby]]
+    focal, principal = intrinsics(probability.shape[0], fov)
+    camera_directions = np.column_stack(((xy[:, 0] - principal) / focal,
+                                         -(xy[:, 1] - principal) / focal,
+                                         -np.ones(len(xy))))
+    camera_directions /= np.linalg.norm(camera_directions, axis=1, keepdims=True)
+    directions = camera_directions @ transform[:3, :3].T
+    vertices = np.asarray(mesh.vertices, dtype=np.float64).copy()
+    origin = transform[:3, 3]
+    ray_distance = np.linalg.norm(vertices[ids] - origin, axis=1)
+    vertices[ids] = origin + ray_distance[:, None] * directions
+    mesh.vertices = vertices
+    return len(ids)
+
+
+def color_vertices_from_rgb(mesh, rgb, transform, fov):
+    """Sample the input image at each vertex's current projected position."""
+    from scipy.ndimage import map_coordinates
+    from geometry import intrinsics
+
+    size = rgb.shape[0]
+    focal, principal = intrinsics(size, fov)
+    camera_vertices = (np.asarray(mesh.vertices) - transform[:3, 3]) @ transform[:3, :3]
+    z = np.maximum(-camera_vertices[:, 2], 1e-8)
+    x = focal * camera_vertices[:, 0] / z + principal
+    y = -focal * camera_vertices[:, 1] / z + principal
+    coordinates = np.vstack((np.clip(y, 0, size - 1), np.clip(x, 0, size - 1)))
+    colors = np.column_stack([
+        map_coordinates(rgb[:, :, channel].astype(np.float32), coordinates,
+                        order=1, mode="nearest") for channel in range(3)
+    ])
+    rgba = np.column_stack((np.clip(np.rint(colors), 0, 255).astype(np.uint8),
+                            np.full(len(colors), 255, dtype=np.uint8)))
+    mesh.visual.vertex_colors = rgba
+
+
+@lru_cache(maxsize=1)
+def load_brnet_model(device):
+    from transformers import AutoModelForImageSegmentation
+    print("Loading ZhengPeng7/BiRefNet_lite...", flush=True)
+    model = AutoModelForImageSegmentation.from_pretrained(
+        "ZhengPeng7/BiRefNet_lite", trust_remote_code=True
+    ).to(device).eval()
+    model.requires_grad_(False)
+    return model
+
+
+def predict_brnet_mask(image, device, output_size):
+    """BiRefNet_lite foreground probability at the depth model's resolution."""
+    from torchvision import transforms
+    model = load_brnet_model(device)
+    preprocess = transforms.Compose([
+        transforms.Resize((1024, 1024)),
+        transforms.ToTensor(),
+        transforms.Normalize([0.485, 0.456, 0.406], [0.229, 0.224, 0.225]),
+    ])
+    inputs = preprocess(image).unsqueeze(0).to(device)
+    with torch.inference_mode():
+        logits = model(inputs)[-1]
+        probability = logits.float().sigmoid()
+        if probability.shape[-2:] != (1024, 1024):
+            probability = F.interpolate(probability, size=(1024, 1024),
+                                        mode="bilinear", align_corners=False)
+        # Average 2x2 probabilities: 0, 1, or 2 steps for 1024, 512, 256.
+        while probability.shape[-2:] != output_size and probability.shape[-1] > output_size[1]:
+            probability = F.avg_pool2d(probability, kernel_size=2, stride=2)
+        if probability.shape[-2:] != output_size:
+            raise ValueError(f"BiRefNet mask size {probability.shape[-2:]} != {output_size}")
+    return probability[0, 0].cpu().numpy()
+
+@lru_cache(maxsize=1)
+def load_model(checkpoint_path, device):
+    checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
+    task = checkpoint.get("task")
+    if task != "pretrained_depth_mask_v2":
+        raise ValueError(f"not a pretrained-v2 checkpoint: {checkpoint_path}")
+    checkpoint_size = checkpoint.get("size", "small")
+    if checkpoint_size != "small":
+        raise ValueError(f"checkpoint is {checkpoint_size}, expected small: {checkpoint_path}")
+    model = SmallDepthNet()
+    incompatible = model.load_state_dict(checkpoint["model"], strict=False)
+    if incompatible.unexpected_keys or any(
+            not key.startswith("backbone.") for key in incompatible.missing_keys):
+        raise ValueError(f"incompatible model weights in {checkpoint_path}: {incompatible}")
+    return model.to(device).eval()
+
+
+def infer(checkpoint_path, image_path, output=None, usingbrnet=True,
+          bilateral=True, resolution=-1, mesh_types=("glb",), reduce=0.0,
+          showmask=False):
+    # Keep the training camera FOV; intrinsics scale with the chosen square size.
+    with Image.open(image_path) as image:
+        image = image.convert("RGB")
+        selected_resolution = select_resolution(image.size, resolution)
+        print(f"Input image: {image.width}x{image.height} | inference resolution: "
+              f"{selected_resolution}x{selected_resolution}", flush=True)
+        brnet_image = image.copy() if usingbrnet else None
+        rgb = np.asarray(image.resize((selected_resolution, selected_resolution), Image.Resampling.BICUBIC),
+                         dtype=np.uint8).copy()
+    resolution = selected_resolution
+    height, width = rgb.shape[:2]
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    model = load_model(checkpoint_path, device)
+    tensor = torch.from_numpy(rgb.astype(np.float32) / 255.0).permute(2, 0, 1)[None].to(device)
+    with torch.inference_mode():
+        mask_probability, predicted_depth = model(tensor)
+    depth = predicted_depth[0, 0].float().cpu().numpy()
+    if usingbrnet:
+        foreground_probability = predict_brnet_mask(brnet_image, device, (height, width))
+        hit = foreground_probability >= 0.5
+        print(f"BiRefNet foreground pixels: {int(hit.sum()):,}/{hit.size:,}", flush=True)
+    else:
+        hit = mask_probability[0, 0].float().cpu().numpy() >= 0.5
+    valid_pixels = hit & np.isfinite(depth) & (depth > 0)
+    valid_count = int(np.count_nonzero(valid_pixels))
+    if valid_count < 3:
+        raise InsufficientForegroundError(
+            f"only {valid_count} pixels have both a predicted hit and positive depth; need at least 3")
+    depth = np.where(valid_pixels, depth, np.inf).astype(np.float32)
+    from geometry import (CAMERA_POSITION, CAMERA_LOOKAT, FOV,
+                       camera_transform, back_project, render)
+    transform = camera_transform(CAMERA_POSITION, CAMERA_LOOKAT)
+    mesh = back_project(depth, transform, FOV)
+    if len(mesh.faces) == 0:
+        raise InsufficientForegroundError("valid pixels did not form any mesh faces")
+    mesh, removed, max_edge_length = remove_discontinuity_faces(mesh)
+    print(f"Depth discontinuity filter: removed {removed:,} triangles "
+          f"(edge limit={max_edge_length:.5f})", flush=True)
+    if len(mesh.faces) == 0:
+        raise InsufficientForegroundError("all triangles crossed a depth discontinuity")
+    if bilateral:
+        print("Applying bilateral mesh smoothing...", flush=True)
+        mesh = bilateral_smooth_mesh(mesh)
+        if usingbrnet:
+            moved = fit_boundary_to_brnet_contour(
+                mesh, valid_pixels, foreground_probability, transform, FOV)
+            print(f"Marching squares 0.5 contour: adjusted {moved:,} boundary vertices", flush=True)
+    mesh.remove_unreferenced_vertices()
+    if reduce:
+        original_faces = len(mesh.faces)
+        mesh = mesh.simplify_quadric_decimation(percent=reduce / 100.0)
+        print(f"Reduced mesh: {original_faces:,} -> {len(mesh.faces):,} faces "
+              f"(requested {reduce:g}%)", flush=True)
+    mesh, removed_after, _ = remove_discontinuity_faces(mesh, max_edge_length)
+    if removed_after:
+        mesh.remove_unreferenced_vertices()
+        print(f"Post-processing: removed {removed_after:,} stretched triangles", flush=True)
+    if len(mesh.faces) == 0:
+        raise InsufficientForegroundError("no triangles remain after mesh filtering")
+    # Simplification creates new vertices, so sample their RGB after reducing.
+    color_vertices_from_rgb(mesh, rgb, transform, FOV)
+    output_dir = Path(output) if output is not None else image_path.parent
+    if output_dir.exists() and not output_dir.is_dir():
+        raise ValueError(f"output must be a directory: {output_dir}")
+    output_dir.mkdir(parents=True, exist_ok=True)
+    variant = (f".{resolution}" if resolution != 256 else "")
+    variant += (".brnet" if usingbrnet else "") + (".bilateral" if bilateral else "")
+    if reduce:
+        variant += ".reduce" + f"{reduce:g}".replace(".", "p")
+    base = output_dir / (image_path.stem + "." + checkpoint_path.stem + variant + ".inferred")
+    if usingbrnet and showmask:
+        mask_path = Path(str(base) + ".mask.png")
+        Image.fromarray((hit.astype(np.uint8) * 255)).save(mask_path)
+        print(f"mask={mask_path}", flush=True)
+    mesh_paths = []
+    for mesh_type in mesh_types:
+        mesh_path = Path(str(base) + f".{mesh_type}")
+        mesh.export(mesh_path)
+        mesh_paths.append(mesh_path)
+        print(f"mesh={mesh_path} | vertices={len(mesh.vertices)} faces={len(mesh.faces)}")
+    preview = Path(str(base) + ".jpg")
+    render(mesh, transform, FOV, height, preview, random_colors=False)
+    print(f"render={preview}")
+    return mesh_paths, preview
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("image", help='files or folders separated by #; bilateral is on by default; per-entry options: [obj;stl|70|nonbilateral]')
+    parser.add_argument("--epoch", type=int, default=-1,
+                        help="small checkpoint epoch; -1 selects the latest (default: -1)")
+    parser.add_argument("--resolution", type=int, choices=(-1, *RESOLUTIONS), default=-1,
+                        help="square inference size; -1 selects the size closest to the input's longest side (default: -1)")
+    parser.add_argument("--usingbrnet", action="store_true", default=True,
+                        help="use BiRefNet_lite foreground mask at 0.5 threshold (enabled by default)")
+    parser.add_argument("--showmask", action="store_true", default=False,
+                        help="save the predicted mask PNG (default: disabled)")
+    parser.add_argument("--skip-generated-files", action=argparse.BooleanOptionalAction,
+                        default=True,
+                        help="skip inferdepthnet preview JPGs and mask PNGs (default: True)")
+    parser.add_argument("-o", "--output", type=Path, help="output directory (default: JPG directory)")
+    args = parser.parse_args()
+    if args.epoch != -1 and args.epoch < 1:
+        raise SystemExit("Error: --epoch must be -1 or positive")
+    try:
+        file_count, found_count, images, suffix_counts = collect_images(
+            args.image, skip_generated_files=args.skip_generated_files)
+    except ValueError as exc:
+        raise SystemExit(f"Input error: {exc}") from exc
+    print_input_summary(file_count, found_count, images, suffix_counts)
+    if not images:
+        print("No valid images to process.", flush=True)
+        return
+    checkpoint = find_checkpoint(args.epoch)
+    if checkpoint is None or not checkpoint.is_file():
+        raise SystemExit(f"Checkpoint error: no matching checkpoint found in {CHECKPOINT_FOLDER} "
+                         f"for small, epoch={args.epoch}")
+    print(f"Loading checkpoint: {checkpoint}", flush=True)
+    succeeded = 0
+    skipped = 0
+    failed = 0
+    for index, (image_path, options) in enumerate(images, 1):
+        print(f"Image {index:,}/{len(images):,}: {image_path} | "
+              f"type={';'.join(options['mesh_types'])} | reduce={options['reduce']:g}% | "
+              f"bilateral={options['bilateral']}", flush=True)
+        try:
+            infer(checkpoint, image_path, args.output, args.usingbrnet,
+                  options["bilateral"], args.resolution, options["mesh_types"],
+                  options["reduce"], args.showmask)
+            succeeded += 1
+        except InsufficientForegroundError as exc:
+            skipped += 1
+            print(f"Skipped image {index:,}/{len(images):,}: {image_path} | {exc}", flush=True)
+        except Exception:
+            failed += 1
+            print(f"Failed image {index:,}/{len(images):,}: {image_path}", flush=True)
+            traceback.print_exc()
+    print(f"Completed {len(images):,} images | succeeded={succeeded:,} | "
+          f"skipped={skipped:,} | failed={failed:,}.", flush=True)
+
+
+if __name__ == "__main__":
+    main()

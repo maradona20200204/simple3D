@@ -1,0 +1,7 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+checkpoints_depth_fullres/*.pth
+*.inferred.glb
+*.inferred.jpg
+*.inferred.mask.png
