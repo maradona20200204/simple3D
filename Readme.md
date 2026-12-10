@@ -27,7 +27,7 @@ This is a vibe coding project. Most work used GPT-6 Sol (mild mode); hard debugg
 在本目录执行：
 
 ```powershell
-python3 inferdepthnet.py "test/paifang.jpg[glb;obj;stl]#test/girl.jpg[obj|nonbilateral]"
+python3 inferdepthnet.py "test/paifang.jpg[glb;obj;stl]#test/strongman.png[glb]"
 ```
 
 输入项用 `#` 分隔，既可以是图像文件，也可以是文件夹。文件夹会递归扫描。每项末尾可写 `[格式|减面百分比|bilateral]`，各项顺序不限；例如 `[obj;stl|70|nonbilateral]`。默认格式为 GLB，默认不减面，默认启用 bilateral。减面使用 QEM；`25` 与 `25%` 都表示减少约 25% 的三角面。`nonbilateral` 只关闭该输入项的双边平滑。
@@ -56,10 +56,10 @@ python3 inferdepthnet.py "test" --no-skip-generated-files
 
 ![牌坊推理预览](test/paifang.pretrained_small_epoch144.1024.brnet.bilateral.inferred.jpg)
 
-girl 输入图：
+strongman 输入图：
 
-![girl 输入](test/girl.jpg)
+![strongman 输入](test/strongman.png)
 
-girl 推理预览（epoch 144，未减面）：
+strongman 推理预览（epoch 144，未减面）：
 
-![girl 推理预览](test/girl.pretrained_small_epoch144.brnet.bilateral.inferred.jpg)
+![strongman 推理预览](test/strongman.pretrained_small_epoch144.1024.brnet.bilateral.inferred.jpg)
