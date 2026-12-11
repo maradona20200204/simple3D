@@ -153,7 +153,7 @@ The small-model result in this project can be obtained by about **three days of 
 
 恐龙推理预览（epoch 144，未减面） / Dinosaur inference preview (epoch 144, no reduction):
 
-![Dinosaur preview](test/dinosaur.pretrained_small_epoch144.1024.brnet.bilateral.inferred.jpg)
+![Dinosaur preview](test/dinosaur_inferred.jpg)
 
 Strongman 输入 / Strongman input:
 
@@ -161,4 +161,4 @@ Strongman 输入 / Strongman input:
 
 Strongman 推理预览（epoch 144，未减面） / Strongman inference preview (epoch 144, no reduction):
 
-![Strongman preview](test/strongman.pretrained_small_epoch144.1024.brnet.bilateral.inferred.jpg)
+![Strongman preview](test/strongman_inferred.jpg)
