@@ -3,8 +3,5 @@ __pycache__/
 .pytest_cache/
 checkpoints_depth_fullres/*.pth
 *.onnx
-*.inferred.glb
-*.inferred.jpg
-*.inferred.mask.png
 *.exe
 assets/
