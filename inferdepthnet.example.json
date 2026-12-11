@@ -1,0 +1,8 @@
+{
+  "pathstr": "test/dinosaur.png[glb;obj|25%]",
+  "showmask": true,
+  "onnx": false,
+  "onnxcuda": true,
+  "onnxcpu": false
+}
+

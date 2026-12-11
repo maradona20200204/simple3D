@@ -623,7 +623,7 @@ def infer(checkpoint_path, image_path, output=None, usingbrnet=True,
 def main():
     print_banner()
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("image", help='files or folders separated by #; bilateral is on by default; per-entry options: [obj;stl|70|nonbilateral]')
+    parser.add_argument("image", help='files/folders separated by #, or a JSON configuration file')
     parser.add_argument("--epoch", type=int, default=-1,
                         help="small checkpoint epoch; -1 selects the latest (default: -1)")
     parser.add_argument("--resolution", type=int, choices=(-1, *RESOLUTIONS), default=-1,
@@ -636,12 +636,57 @@ def main():
                         help="use ONNX Runtime models from checkpoints_depth_fullres (default: disabled)")
     parser.add_argument("--onnxcpu", action="store_true", default=False,
                         help="use ONNX Runtime on CPU only; implies --onnx (default: disabled)")
+    parser.add_argument("--onnxcuda", action="store_true", default=False,
+                        help="use ONNX Runtime with CUDA; implies --onnx")
     parser.add_argument("--skip-generated-files", action=argparse.BooleanOptionalAction,
                         default=True,
                         help="skip inferdepthnet preview JPGs and mask PNGs (default: True)")
     parser.add_argument("-o", "--output", type=Path, help="output directory (default: JPG directory)")
     args = parser.parse_args()
-    args.onnx = args.onnx or args.onnxcpu
+    if sum((args.onnx, args.onnxcpu, args.onnxcuda)) > 1:
+        parser.error("onnx, onnxcpu, and onnxcuda cannot be enabled together")
+    if args.image.lower().endswith(".json"):
+        config_path = Path(args.image)
+        try:
+            with config_path.open("r", encoding="utf-8-sig") as stream:
+                config = json.load(stream)
+        except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+            parser.error(f"cannot read JSON configuration {config_path}: {exc}")
+        if not isinstance(config, dict):
+            parser.error("JSON configuration must be an object")
+        if not isinstance(config.get("pathstr"), str) or not config["pathstr"].strip():
+            parser.error("JSON configuration requires a nonempty 'pathstr' string")
+        allowed = {"pathstr", "epoch", "resolution", "usingbrnet", "showmask",
+                   "onnx", "onnxcpu", "onnxcuda", "skip_generated_files", "output"}
+        unknown = set(config) - allowed
+        if unknown:
+            parser.error(f"unknown JSON fields: {', '.join(sorted(unknown))}")
+        for key in ("epoch", "resolution"):
+            if key in config and (type(config[key]) is not int):
+                parser.error(f"JSON field '{key}' must be an integer")
+        for key in ("usingbrnet", "showmask", "onnx", "onnxcpu", "onnxcuda",
+                    "skip_generated_files"):
+            if key in config and type(config[key]) is not bool:
+                parser.error(f"JSON field '{key}' must be true or false")
+        if "output" in config and config["output"] is not None and not isinstance(config["output"], str):
+            parser.error("JSON field 'output' must be a path string or null")
+        args.image = config["pathstr"]
+        for key in allowed - {"pathstr", "output"}:
+            if key in config:
+                setattr(args, key, config[key])
+        if config.get("output") is not None:
+            args.output = Path(config["output"])
+    if sum((args.onnx, args.onnxcpu, args.onnxcuda)) > 1:
+        parser.error("onnx, onnxcpu, and onnxcuda cannot be enabled together")
+    args.onnx = args.onnx or args.onnxcpu or args.onnxcuda
+    if args.onnxcuda:
+        try:
+            if "CUDAExecutionProvider" not in prepare_onnx_runtime().get_available_providers():
+                parser.error("onnxcuda requires ONNX Runtime CUDAExecutionProvider")
+        except ImportError as exc:
+            parser.error(f"onnxcuda requires onnxruntime: {exc}")
+    if args.resolution not in (-1, *RESOLUTIONS):
+        parser.error("resolution must be -1, 256, 512, or 1024")
     if args.epoch != -1 and args.epoch < 1:
         raise SystemExit("Error: --epoch must be -1 or positive")
     try:
