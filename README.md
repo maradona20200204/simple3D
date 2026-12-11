@@ -163,7 +163,7 @@ Strongman 推理预览（epoch 144，未减面） / Strongman inference preview 
 
 ![Strongman preview](test/strongman_inferred.jpg)
 
-流程图 / Pipeline
+## 流程图 / Pipeline
 
 ![Chinese Pipeline](test/Chinese_introduction.jpg)
 
