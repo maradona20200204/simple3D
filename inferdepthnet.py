@@ -4,6 +4,8 @@ Usage: python3 inferdepthnet.py "test/angle90.jpg[obj|70]#test/dinosaur.png[obj;
        python3 inferdepthnet.py "test/dinosaur.png[glb;stl;obj|30%]" --showmask
 """
 import argparse
+import hashlib
+import json
 import math
 import traceback
 from collections import Counter
@@ -15,11 +17,44 @@ import torch
 from torch.nn import functional as F
 from model import PretrainedDepthNet as SmallDepthNet
 
+# =============================================================================
+#  01 / INPUTS AND CHECKPOINTS
+# =============================================================================
 CHECKPOINT_FOLDER = Path(__file__).resolve().with_name("checkpoints_depth_fullres")
 HF_MODEL_REPO = "Claude1997/Simple3D"
 RESOLUTIONS = (256, 512, 1024)
 MESH_TYPES = ("glb", "stl", "obj")
 IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".bmp", ".webp", ".tif", ".tiff"}
+
+_BANNER_FONT = {
+    "S": ("#####", "#....", "#....", "#####", "....#", "....#", "#####"),
+    "I": ("#####", "..#..", "..#..", "..#..", "..#..", "..#..", "#####"),
+    "M": ("#...#", "##.##", "#.#.#", "#...#", "#...#", "#...#", "#...#"),
+    "P": ("####.", "#...#", "#...#", "####.", "#....", "#....", "#...."),
+    "L": ("#....", "#....", "#....", "#....", "#....", "#....", "#####"),
+    "E": ("#####", "#....", "#....", "####.", "#....", "#....", "#####"),
+    "3": ("#####", "....#", "....#", ".####", "....#", "....#", "#####"),
+    "D": ("####.", "#...#", "#...#", "#...#", "#...#", "#...#", "####."),
+}
+
+
+def print_banner():
+    """Draw SIMPLE3D with a two-row, three-column extruded shadow."""
+    word = "SIMPLE3D"
+    front = ["  ".join(_BANNER_FONT[letter][row] for letter in word)
+             for row in range(7)]
+    width = max(map(len, front)) + 3
+    canvas = [[" " for _ in range(width)] for _ in range(9)]
+    for row, line in enumerate(front):
+        for col, char in enumerate(line):
+            if char == "#":
+                canvas[row + 2][col + 3] = "/"
+    for row, line in enumerate(front):
+        for col, char in enumerate(line):
+            if char == "#":
+                canvas[row][col] = "#"
+    print("\n".join("".join(row).rstrip() for row in canvas), flush=True)
+    print(" " * 12 + "DEPTH  /  MESH  /  SIMPLE3D\n", flush=True)
 
 
 def is_generated_image(path):
@@ -37,7 +72,7 @@ def parse_input_entry(value):
     if raw.endswith("]") and "[" in raw:
         raw, option_text = raw.rsplit("[", 1)
         seen = set()
-        for part in option_text[:-1].split("|"):
+        for part in (option_text[:-1].split("|") if option_text[:-1].strip() else ()):
             part = part.strip().lower()
             if part in ("bilateral", "nonbilateral"):
                 category = "bilateral"
@@ -60,6 +95,23 @@ def parse_input_entry(value):
     if not raw:
         raise ValueError("input path is empty")
     return Path(raw), options
+
+
+def effective_config(path, options, *, checkpoint=None, resolution=-1,
+                     usingbrnet=True, onnx=False, onnxcpu=False, showmask=False):
+    """Represent the file and effective settings, independent of option order."""
+    return {
+        "file": str(path.resolve()).casefold(),
+        "mesh_types": sorted(options["mesh_types"]),
+        "reduce": options["reduce"],
+        "bilateral": options["bilateral"],
+        "checkpoint": checkpoint.stem if checkpoint is not None else None,
+        "resolution": resolution,
+        "usingbrnet": usingbrnet,
+        "onnx": onnx,
+        "onnxcpu": onnxcpu,
+        "showmask": showmask,
+    }
 
 
 def collect_images(value, skip_generated_files=True):
@@ -104,14 +156,15 @@ def collect_images(value, skip_generated_files=True):
             add_file(entry, options)
     unique_by_path = {}
     for path, options in found:
-        unique_by_path.setdefault(str(path.resolve()).casefold(), (path, options))
+        key = json.dumps(effective_config(path, options), sort_keys=True)
+        unique_by_path.setdefault(key, (path, options))
     unique = list(unique_by_path.values())
     return file_count, len(found), unique, suffix_counts
 
 
 def print_input_summary(file_count, image_count, images, suffix_counts):
     print(f"Files scanned: {file_count:,} | valid images: {image_count:,} | "
-          f"unique image paths: {len(images):,}", flush=True)
+          f"unique image/config entries: {len(images):,}", flush=True)
     print("Statistics of valid images")
     print(f"{'Suffix':<12} {'COUNT(1)':>10}")
     print(f"{'-' * 12} {'-' * 10}")
@@ -178,6 +231,50 @@ def find_checkpoint(epoch):
         raise RuntimeError(f"Could not obtain {filename or 'the latest small checkpoint'} "
                            f"from https://huggingface.co/{HF_MODEL_REPO}: {exc}") from exc
 
+
+def find_onnx_checkpoint(epoch):
+    prefix = "correction_pretrained_small_epoch"
+    if epoch == -1:
+        candidates = [path for path in CHECKPOINT_FOLDER.glob(f"{prefix}*.onnx")
+                      if path.stem.removeprefix(prefix).isdigit()]
+        if candidates:
+            epoch = max(int(path.stem.removeprefix(prefix)) for path in candidates)
+        else:
+            try:
+                from huggingface_hub import HfApi
+
+                files = HfApi().list_repo_files(HF_MODEL_REPO)
+            except Exception as exc:
+                raise RuntimeError(f"Could not list ONNX models in https://huggingface.co/{HF_MODEL_REPO}: {exc}") from exc
+            epochs = [int(name[len(prefix):-5]) for name in files
+                      if name.startswith(prefix) and name.endswith(".onnx")
+                      and name[len(prefix):-5].isdigit() and "/" not in name]
+            if not epochs:
+                raise FileNotFoundError(f"no correction ONNX model found in {HF_MODEL_REPO}")
+            epoch = max(epochs)
+    path = CHECKPOINT_FOLDER / f"{prefix}{epoch}.onnx"
+    ensure_onnx_file(path)
+    return CHECKPOINT_FOLDER / f"pretrained_small_epoch{epoch}.pth"
+
+
+def ensure_onnx_file(path):
+    if path.is_file():
+        return path
+    try:
+        from huggingface_hub import hf_hub_download
+
+        print(f"Downloading {path.name} from https://huggingface.co/{HF_MODEL_REPO} ...",
+              flush=True)
+        return Path(hf_hub_download(repo_id=HF_MODEL_REPO, filename=path.name,
+                                    local_dir=CHECKPOINT_FOLDER))
+    except Exception as exc:
+        raise RuntimeError(f"Could not obtain {path.name} from "
+                           f"https://huggingface.co/{HF_MODEL_REPO}: {exc}") from exc
+
+
+# =============================================================================
+#  02 / MESH CLEANUP AND COLOR
+# =============================================================================
 
 def bilateral_smooth_mesh(mesh, iterations=2):
     """Smooth vertices along their normals using spatial and height weights.
@@ -294,6 +391,10 @@ def color_vertices_from_rgb(mesh, rgb, transform, fov):
 
 
 @lru_cache(maxsize=1)
+# =============================================================================
+#  03 / PYTORCH INFERENCE
+# =============================================================================
+
 def load_brnet_model(device):
     from transformers import AutoModelForImageSegmentation
     print("Loading ZhengPeng7/BiRefNet_lite...", flush=True)
@@ -344,9 +445,77 @@ def load_model(checkpoint_path, device):
     return model.to(device).eval()
 
 
+# =============================================================================
+#  04 / ONNX INFERENCE
+# =============================================================================
+
+@lru_cache(maxsize=1)
+def prepare_onnx_runtime():
+    import onnxruntime as ort
+
+    ort.preload_dlls()
+    return ort
+
+
+@lru_cache(maxsize=6)
+def load_onnx_session(path, force_cpu=False):
+    ort = prepare_onnx_runtime()
+    path = ensure_onnx_file(path)
+    providers = (["CUDAExecutionProvider", "CPUExecutionProvider"]
+                 if not force_cpu and "CUDAExecutionProvider" in ort.get_available_providers()
+                 else ["CPUExecutionProvider"])
+    session = ort.InferenceSession(str(path), providers=providers)
+    print(f"Loaded ONNX: {path} | provider={session.get_providers()[0]}", flush=True)
+    return session
+
+
+@lru_cache(maxsize=1)
+def load_onnx_depth_processor():
+    from transformers import AutoImageProcessor
+
+    return AutoImageProcessor.from_pretrained("depth-anything/Depth-Anything-V2-Small-hf")
+
+
+def predict_onnx(rgb, brnet_image, checkpoint_path, force_cpu=False):
+    """Return correction mask, depth, and optional BiRefNet mask at RGB resolution."""
+    height, width = rgb.shape[:2]
+    processor = load_onnx_depth_processor()
+    pixels = processor(images=Image.fromarray(rgb), return_tensors="np").pixel_values
+    backbone = load_onnx_session(CHECKPOINT_FOLDER / "depth_anything_v2_small.onnx", force_cpu)
+    used_cuda = "CUDAExecutionProvider" in backbone.get_providers()
+    feature = backbone.run(None, {"pixel_values": pixels.astype(np.float32)})[0]
+    feature = F.interpolate(torch.from_numpy(feature), size=(height, width),
+                            mode="bicubic", align_corners=False).numpy()
+    correction = load_onnx_session(
+        CHECKPOINT_FOLDER / f"correction_{checkpoint_path.stem}.onnx", force_cpu)
+    used_cuda |= "CUDAExecutionProvider" in correction.get_providers()
+    rgb_input = rgb.astype(np.float32).transpose(2, 0, 1)[None] / 255.0
+    mask, depth = correction.run(None, {"rgb": rgb_input, "depth_feature": feature})
+    brnet_mask = None
+    if brnet_image is not None:
+        resized = brnet_image.resize((1024, 1024), Image.Resampling.BILINEAR)
+        brnet_input = np.asarray(resized, dtype=np.float32).transpose(2, 0, 1)[None] / 255.0
+        mean = np.array([0.485, 0.456, 0.406], dtype=np.float32)[None, :, None, None]
+        std = np.array([0.229, 0.224, 0.225], dtype=np.float32)[None, :, None, None]
+        brnet_input = (brnet_input - mean) / std
+        brnet = load_onnx_session(CHECKPOINT_FOLDER / "birefnet_lite.onnx", force_cpu)
+        used_cuda |= "CUDAExecutionProvider" in brnet.get_providers()
+        brnet_mask = brnet.run(None, {"pixel_values": brnet_input})[0]
+        while brnet_mask.shape[-2:] != (height, width) and brnet_mask.shape[-1] > width:
+            brnet_mask = F.avg_pool2d(torch.from_numpy(brnet_mask), 2, 2).numpy()
+        if brnet_mask.shape[-2:] != (height, width):
+            raise ValueError(f"BiRefNet ONNX mask size {brnet_mask.shape[-2:]} != {(height, width)}")
+        brnet_mask = brnet_mask[0, 0]
+    return mask[0, 0], depth[0, 0], brnet_mask, used_cuda
+
+
+# =============================================================================
+#  05 / IMAGE TO MESH AND OUTPUT FILES
+# =============================================================================
+
 def infer(checkpoint_path, image_path, output=None, usingbrnet=True,
           bilateral=True, resolution=-1, mesh_types=("glb",), reduce=0.0,
-          showmask=False):
+          showmask=False, onnx=False, output_tag="", onnxcpu=False):
     # Keep the training camera FOV; intrinsics scale with the chosen square size.
     with Image.open(image_path) as image:
         image = image.convert("RGB")
@@ -358,18 +527,25 @@ def infer(checkpoint_path, image_path, output=None, usingbrnet=True,
                          dtype=np.uint8).copy()
     resolution = selected_resolution
     height, width = rgb.shape[:2]
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    model = load_model(checkpoint_path, device)
-    tensor = torch.from_numpy(rgb.astype(np.float32) / 255.0).permute(2, 0, 1)[None].to(device)
-    with torch.inference_mode():
-        mask_probability, predicted_depth = model(tensor)
-    depth = predicted_depth[0, 0].float().cpu().numpy()
+    if onnx:
+        mask_probability, depth, foreground_probability, used_cuda = predict_onnx(
+            rgb, brnet_image, checkpoint_path, force_cpu=onnxcpu)
+    else:
+        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        used_cuda = device.type == "cuda"
+        model = load_model(checkpoint_path, device)
+        tensor = torch.from_numpy(rgb.astype(np.float32) / 255.0).permute(2, 0, 1)[None].to(device)
+        with torch.inference_mode():
+            mask_probability, predicted_depth = model(tensor)
+        depth = predicted_depth[0, 0].float().cpu().numpy()
+        mask_probability = mask_probability[0, 0].float().cpu().numpy()
+        foreground_probability = (predict_brnet_mask(brnet_image, device, (height, width))
+                                  if usingbrnet else None)
     if usingbrnet:
-        foreground_probability = predict_brnet_mask(brnet_image, device, (height, width))
         hit = foreground_probability >= 0.5
         print(f"BiRefNet foreground pixels: {int(hit.sum()):,}/{hit.size:,}", flush=True)
     else:
-        hit = mask_probability[0, 0].float().cpu().numpy() >= 0.5
+        hit = mask_probability >= 0.5
     valid_pixels = hit & np.isfinite(depth) & (depth > 0)
     valid_count = int(np.count_nonzero(valid_pixels))
     if valid_count < 3:
@@ -413,6 +589,13 @@ def infer(checkpoint_path, image_path, output=None, usingbrnet=True,
         raise ValueError(f"output must be a directory: {output_dir}")
     output_dir.mkdir(parents=True, exist_ok=True)
     variant = (f".{resolution}" if resolution != 256 else "")
+    if onnx:
+        variant += ".onnx"
+        if onnxcpu:
+            variant += ".cpu"
+    if used_cuda:
+        variant += ".cuda"
+    variant += output_tag
     variant += (".brnet" if usingbrnet else "") + (".bilateral" if bilateral else "")
     if reduce:
         variant += ".reduce" + f"{reduce:g}".replace(".", "p")
@@ -433,7 +616,12 @@ def infer(checkpoint_path, image_path, output=None, usingbrnet=True,
     return mesh_paths, preview
 
 
+# =============================================================================
+#  06 / COMMAND LINE AND BATCH PROCESSING
+# =============================================================================
+
 def main():
+    print_banner()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("image", help='files or folders separated by #; bilateral is on by default; per-entry options: [obj;stl|70|nonbilateral]')
     parser.add_argument("--epoch", type=int, default=-1,
@@ -444,11 +632,16 @@ def main():
                         help="use BiRefNet_lite foreground mask at 0.5 threshold (enabled by default)")
     parser.add_argument("--showmask", action="store_true", default=False,
                         help="save the predicted mask PNG (default: disabled)")
+    parser.add_argument("--onnx", action="store_true", default=False,
+                        help="use ONNX Runtime models from checkpoints_depth_fullres (default: disabled)")
+    parser.add_argument("--onnxcpu", action="store_true", default=False,
+                        help="use ONNX Runtime on CPU only; implies --onnx (default: disabled)")
     parser.add_argument("--skip-generated-files", action=argparse.BooleanOptionalAction,
                         default=True,
                         help="skip inferdepthnet preview JPGs and mask PNGs (default: True)")
     parser.add_argument("-o", "--output", type=Path, help="output directory (default: JPG directory)")
     args = parser.parse_args()
+    args.onnx = args.onnx or args.onnxcpu
     if args.epoch != -1 and args.epoch < 1:
         raise SystemExit("Error: --epoch must be -1 or positive")
     try:
@@ -461,32 +654,55 @@ def main():
         print("No valid images to process.", flush=True)
         return
     try:
-        checkpoint = find_checkpoint(args.epoch)
+        checkpoint = (find_onnx_checkpoint(args.epoch) if args.onnx
+                      else find_checkpoint(args.epoch))
     except (RuntimeError, OSError) as exc:
         raise SystemExit(f"Checkpoint error: {exc}") from exc
-    print(f"Loading checkpoint: {checkpoint}", flush=True)
+    selected = (CHECKPOINT_FOLDER / f"correction_{checkpoint.stem}.onnx"
+                if args.onnx else checkpoint)
+    print(f"Selected {'ONNX correction' if args.onnx else 'checkpoint'}: {selected}", flush=True)
     succeeded = 0
     skipped = 0
     failed = 0
-    for index, (image_path, options) in enumerate(images, 1):
-        print(f"Image {index:,}/{len(images):,}: {image_path} | "
-              f"type={';'.join(options['mesh_types'])} | reduce={options['reduce']:g}% | "
-              f"bilateral={options['bilateral']}", flush=True)
-        try:
-            infer(checkpoint, image_path, args.output, args.usingbrnet,
-                  options["bilateral"], args.resolution, options["mesh_types"],
-                  options["reduce"], args.showmask)
-            succeeded += 1
-        except InsufficientForegroundError as exc:
-            skipped += 1
-            print(f"Skipped image {index:,}/{len(images):,}: {image_path} | {exc}", flush=True)
-        except Exception:
-            failed += 1
-            print(f"Failed image {index:,}/{len(images):,}: {image_path}", flush=True)
-            traceback.print_exc()
+    try:
+        for index, (image_path, options) in enumerate(images, 1):
+            print("\n" + "=" * 72, flush=True)
+            print(f"\033[31mImage {index:,}/{len(images):,}\033[0m: {image_path} | "
+                  f"type={';'.join(options['mesh_types'])} | reduce={options['reduce']:g}% | "
+                  f"bilateral={options['bilateral']}", flush=True)
+            print("=" * 72, flush=True)
+            try:
+                config = effective_config(
+                    image_path, options, checkpoint=checkpoint, resolution=args.resolution,
+                    usingbrnet=args.usingbrnet, onnx=args.onnx,
+                    onnxcpu=args.onnxcpu, showmask=args.showmask)
+                config_bytes = json.dumps(config, sort_keys=True, separators=(",", ":")).encode("utf-8")
+                output_tag = ".cfg" + hashlib.sha256(config_bytes).hexdigest()[:10]
+                infer(checkpoint, image_path, args.output, args.usingbrnet,
+                      options["bilateral"], args.resolution, options["mesh_types"],
+                      options["reduce"], args.showmask, args.onnx, output_tag,
+                      args.onnxcpu)
+                succeeded += 1
+            except InsufficientForegroundError as exc:
+                skipped += 1
+                print(f"Skipped image {index:,}/{len(images):,}: {image_path} | {exc}", flush=True)
+            except Exception:
+                failed += 1
+                print(f"Failed image {index:,}/{len(images):,}: {image_path}", flush=True)
+                traceback.print_exc()
+            finally:
+                print("=" * 72, flush=True)
+    except KeyboardInterrupt:
+        print(f"\nInterrupted by Ctrl+C | succeeded={succeeded:,} | "
+              f"skipped={skipped:,} | failed={failed:,}.", flush=True)
+        raise SystemExit(130) from None
     print(f"Completed {len(images):,} images | succeeded={succeeded:,} | "
           f"skipped={skipped:,} | failed={failed:,}.", flush=True)
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except KeyboardInterrupt:
+        print("\nInterrupted by Ctrl+C.", flush=True)
+        raise SystemExit(130) from None
