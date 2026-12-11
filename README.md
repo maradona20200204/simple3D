@@ -162,3 +162,9 @@ Strongman 输入 / Strongman input:
 Strongman 推理预览（epoch 144，未减面） / Strongman inference preview (epoch 144, no reduction):
 
 ![Strongman preview](test/strongman_inferred.jpg)
+
+流程图 / Pipeline
+
+![Chinese Pipeline](test/Chinese_introduction.jpg)
+
+![English Pipeline](test/English_introduction.jpg)
