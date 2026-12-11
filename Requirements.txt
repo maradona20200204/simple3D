@@ -1,0 +1,12 @@
+numpy
+Pillow
+torch
+torchvision
+transformers
+huggingface_hub
+timm
+trimesh
+scipy
+scikit-image
+numba
+fast-simplification

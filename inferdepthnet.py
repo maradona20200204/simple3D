@@ -1,7 +1,7 @@
 """Infer depth and ray hits with a pretrained-v2 checkpoint, then export a mesh and JPG preview.
 
-Usage: python3 inferdepthnet.py "test/angle90.jpg[obj|70]#test/girl.jpg[obj;stl|nonbilateral]"
-       python3 inferdepthnet.py "test/paifang.jpg[glb;stl;obj|30%]" --showmask
+Usage: python3 inferdepthnet.py "test/angle90.jpg[obj|70]#test/dinosaur.png[obj;stl|nonbilateral]"
+       python3 inferdepthnet.py "test/dinosaur.png[glb;stl;obj|30%]" --showmask
 """
 import argparse
 import math
@@ -16,6 +16,7 @@ from torch.nn import functional as F
 from model import PretrainedDepthNet as SmallDepthNet
 
 CHECKPOINT_FOLDER = Path(__file__).resolve().with_name("checkpoints_depth_fullres")
+HF_MODEL_REPO = "Claude1997/Simple3D"
 RESOLUTIONS = (256, 512, 1024)
 MESH_TYPES = ("glb", "stl", "obj")
 IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".bmp", ".webp", ".tif", ".tiff"}
@@ -148,11 +149,34 @@ def select_resolution(image_size, requested):
 def find_checkpoint(epoch):
     prefix = "pretrained_small_epoch"
     if epoch != -1:
-        return CHECKPOINT_FOLDER / f"{prefix}{epoch}.pth"
-    paths = [path for path in CHECKPOINT_FOLDER.glob(f"{prefix}*.pth")
-             if path.stem.removeprefix(prefix).isdigit()]
-    return (max(paths, key=lambda path: int(path.stem.removeprefix(prefix)))
-            if paths else None)
+        path = CHECKPOINT_FOLDER / f"{prefix}{epoch}.pth"
+        if path.is_file():
+            return path
+        filename = path.name
+    else:
+        paths = [path for path in CHECKPOINT_FOLDER.glob(f"{prefix}*.pth")
+                 if path.stem.removeprefix(prefix).isdigit()]
+        if paths:
+            return max(paths, key=lambda path: int(path.stem.removeprefix(prefix)))
+        filename = None
+
+    try:
+        from huggingface_hub import HfApi, hf_hub_download
+        if filename is None:
+            files = HfApi().list_repo_files(HF_MODEL_REPO)
+            candidates = [name for name in files
+                          if name.startswith(prefix) and name.endswith(".pth")
+                          and name[len(prefix):-4].isdigit() and "/" not in name]
+            if not candidates:
+                raise FileNotFoundError(f"no small checkpoints found in {HF_MODEL_REPO}")
+            filename = max(candidates, key=lambda name: int(name[len(prefix):-4]))
+        print(f"Downloading {filename} from https://huggingface.co/{HF_MODEL_REPO} ...",
+              flush=True)
+        return Path(hf_hub_download(repo_id=HF_MODEL_REPO, filename=filename,
+                                    local_dir=CHECKPOINT_FOLDER))
+    except Exception as exc:
+        raise RuntimeError(f"Could not obtain {filename or 'the latest small checkpoint'} "
+                           f"from https://huggingface.co/{HF_MODEL_REPO}: {exc}") from exc
 
 
 def bilateral_smooth_mesh(mesh, iterations=2):
@@ -436,10 +460,10 @@ def main():
     if not images:
         print("No valid images to process.", flush=True)
         return
-    checkpoint = find_checkpoint(args.epoch)
-    if checkpoint is None or not checkpoint.is_file():
-        raise SystemExit(f"Checkpoint error: no matching checkpoint found in {CHECKPOINT_FOLDER} "
-                         f"for small, epoch={args.epoch}")
+    try:
+        checkpoint = find_checkpoint(args.epoch)
+    except (RuntimeError, OSError) as exc:
+        raise SystemExit(f"Checkpoint error: {exc}") from exc
     print(f"Loading checkpoint: {checkpoint}", flush=True)
     succeeded = 0
     skipped = 0
