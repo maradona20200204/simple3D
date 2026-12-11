@@ -88,6 +88,29 @@ Supported fields are `pathstr`, `resolution`, `epoch`, `usingbrnet`, `showmask`,
 
 After startup, the program prints scan statistics. It skips missing, non-image, or unreadable files. A per-image failure prints a traceback and processing continues; an image with fewer than three valid foreground points is skipped.
 
+## 1024×1024 速度与重建范围 / 1024×1024 speed and reconstruction scope
+
+2026 年 12 月 11 日在单张 NVIDIA RTX 3090 上实测。把同一张 `tyre.jpg` 用双三次插值放大为 1024×1024 PNG，分别输入两个程序。simple3D 使用 `inferdepthnet.cpp` 编译的 Windows 程序、ONNX Runtime CUDA、epoch 144、BiRefNet、双边平滑，导出 GLB 和 JPG，未减面。TripoSG 按 `TripoSG/steps.txt` 的命令运行，使用默认 50 个推理步、seed 42、guidance 7、无面数限制，导出 GLB。这里的 1024×1024 是**输入图像尺寸**；两套模型仍使用各自的内部预处理和网络尺寸。
+
+Measured on 11 December 2026 with one NVIDIA RTX 3090. The same `tyre.jpg` was bicubic-resized to a 1024×1024 PNG for both programs. simple3D used the Windows build of `inferdepthnet.cpp`, ONNX Runtime CUDA, epoch 144, BiRefNet, bilateral smoothing, GLB and JPG output, and no face reduction. TripoSG followed `TripoSG/steps.txt` with its defaults of 50 inference steps, seed 42, guidance 7, no face limit, and GLB output. **1024×1024 refers to the input image**; each model still applies its own internal preprocessing and network sizes.
+
+| 程序 / Program | 单张冷启动命令总耗时 / Cold single-run wall time | 模型已加载后的第二张：推理阶段 / Second image: inference stage | 模型已加载后的第二张：读图至导出 / Second image: input to export |
+| --- | ---: | ---: | ---: |
+| simple3D C++ | 12.87 秒 / s | 0.93 秒 / s | 1.70 秒 / s |
+| TripoSG | 37.27 秒 / s | 22.43 秒 / s | 22.85 秒 / s |
+
+第二张轮胎图在同一进程内、先处理另一张 1024×1024 图片后计时；两套程序均复用已加载的模型。按完整重建计，simple3D 在这次非首张测试中约快 13.4 倍。simple3D 的“推理阶段”包括图像预处理与三段 ONNX 预测；TripoSG 的“推理阶段”是其图像条件生成管线，包含几何解码，因此这两列的阶段边界不完全相同。冷启动数字包括进程启动和模型加载，可能随缓存、磁盘和 GPU 状态变化。
+
+The tyre was timed as the **second image in the same process**, after another 1024×1024 image, so both programs reused loaded models. For full reconstruction, simple3D was about 13.4× faster in this warm second-image test. The simple3D inference stage includes image preprocessing and three ONNX predictions; the TripoSG pipeline stage includes image-conditioned generation and geometry decoding, so these stage boundaries are not identical. Cold wall times include process startup and model loading and may vary with caches, storage, and GPU state.
+
+**重建范围与质量：**simple3D 从单视角深度反投影生成**可见曲面**，不推断物体背面等不可见区域。TripoSG 具备生成**不可见曲面**的能力，通常可给出更完整、明显更逼真的几何形状；它的耗时和训练资源也高得多。完整性与视觉质量依具体图片而异，速度数字并不表示两者完成了同一种几何任务。
+
+**Scope and quality:** simple3D back-projects single-view depth to reconstruct the **visible surface**; it does not infer unseen regions such as the back of an object. TripoSG can generate **unseen surfaces** and usually produces more complete, visibly more realistic geometry, at substantially higher inference and training cost. Completeness and visual quality depend on the image; the timing comparison does not imply identical geometric tasks.
+
+**训练资源 / Training resources:** 本项目的 small 模型结果可由单张 RTX 3090 约三天**微调**得到（本项目训练记录）。[TripoSG 论文](https://arxiv.org/abs/2502.06608)报告其完整训练约使用 **160 张 A100、三周**。前者是微调，后者是完整训练，两组数字并非同口径训练基准。
+
+The small-model result in this project can be obtained by about **three days of fine-tuning on one RTX 3090** (project training record). The [TripoSG paper](https://arxiv.org/abs/2502.06608) reports about **three weeks of full training on 160 A100 GPUs**. Fine-tuning and full training are different workloads, so these figures are not like-for-like training benchmarks.
+
 ## 示例图 / Example images
 
 恐龙输入 / Dinosaur input:
