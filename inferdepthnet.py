@@ -2,11 +2,13 @@
 
 Usage: python3 inferdepthnet.py "test/angle90.jpg[obj|70]#test/dinosaur.png[obj;stl|nonbilateral]"
        python3 inferdepthnet.py "test/dinosaur.png[glb;stl;obj|30%]" --showmask
+       python3 inferdepthnet.py "test/dinosaur.png[glb|nonwatertight]"
 """
 import argparse
 import hashlib
 import json
 import math
+import time
 import traceback
 from collections import Counter
 from functools import lru_cache
@@ -24,6 +26,8 @@ CHECKPOINT_FOLDER = Path(__file__).resolve().with_name("checkpoints_depth_fullre
 HF_MODEL_REPO = "Claude1997/Simple3D"
 RESOLUTIONS = (256, 512, 1024)
 MESH_TYPES = ("glb", "stl", "obj")
+AREA_FILTER_TAU = 0.001
+DEFAULT_CAMERA_RAY_DEPTH = 0.05
 IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".bmp", ".webp", ".tif", ".tiff"}
 
 _BANNER_FONT = {
@@ -68,7 +72,8 @@ class InsufficientForegroundError(ValueError):
 
 def parse_input_entry(value):
     raw = value.strip().strip('"')
-    options = {"mesh_types": ("glb",), "reduce": 0.0, "bilateral": True}
+    options = {"mesh_types": ("glb",), "reduce": 0.0, "bilateral": True,
+               "watertight": True}
     if raw.endswith("]") and "[" in raw:
         raw, option_text = raw.rsplit("[", 1)
         seen = set()
@@ -77,6 +82,9 @@ def parse_input_entry(value):
             if part in ("bilateral", "nonbilateral"):
                 category = "bilateral"
                 options[category] = part == "bilateral"
+            elif part in ("watertight", "nonwatertight"):
+                category = "watertight"
+                options[category] = part == "watertight"
             elif part in MESH_TYPES or ";" in part:
                 category = "mesh_types"
                 try:
@@ -98,13 +106,15 @@ def parse_input_entry(value):
 
 
 def effective_config(path, options, *, checkpoint=None, resolution=-1,
-                     usingbrnet=True, onnx=False, onnxcpu=False, showmask=False):
+                     usingbrnet=True, onnx=False, onnxcpu=False, showmask=False,
+                     camera_ray_depth=DEFAULT_CAMERA_RAY_DEPTH):
     """Represent the file and effective settings, independent of option order."""
-    return {
+    config = {
         "file": str(path.resolve()).casefold(),
         "mesh_types": sorted(options["mesh_types"]),
         "reduce": options["reduce"],
         "bilateral": options["bilateral"],
+        "watertight": options["watertight"],
         "checkpoint": checkpoint.stem if checkpoint is not None else None,
         "resolution": resolution,
         "usingbrnet": usingbrnet,
@@ -112,6 +122,149 @@ def effective_config(path, options, *, checkpoint=None, resolution=-1,
         "onnxcpu": onnxcpu,
         "showmask": showmask,
     }
+    if options["watertight"]:
+        config["camera_ray_depth"] = camera_ray_depth
+    return config
+
+
+def filter_mesh_by_area(mesh, tau):
+    """Discard components by summed triangle area, then clean the mesh."""
+    import trimesh
+    if not 0 <= tau < 1:
+        raise ValueError("area_tau must be in [0, 1)")
+    started = time.perf_counter()
+    mesh.update_faces(mesh.nondegenerate_faces() & mesh.unique_faces())
+    mesh.remove_unreferenced_vertices()
+    components = list(trimesh.graph.connected_components(
+        mesh.face_adjacency, nodes=np.arange(len(mesh.faces))))
+    if not components:
+        raise InsufficientForegroundError("no triangles remain after mesh cleanup")
+    before = (len(components), len(mesh.vertices), len(mesh.faces))
+    areas = np.asarray(mesh.area_faces)
+    largest = max(areas[index].sum() for index in components)
+    keep = np.zeros(len(mesh.faces), dtype=bool)
+    kept = 0
+    for index in components:
+        if areas[index].sum() >= largest * tau:
+            keep[index] = True
+            kept += 1
+    mesh.update_faces(keep)
+    mesh.remove_unreferenced_vertices()
+    after = (kept, len(mesh.vertices), len(mesh.faces))
+    print(f"Area filter (tau={tau:g}): components/vertices/faces "
+          f"{before} -> {after} | {time.perf_counter() - started:.2f}s", flush=True)
+    return mesh
+
+
+def split_bowtie_vertices(mesh):
+    """Separate triangle fans that meet only at a point."""
+    from collections import defaultdict
+    import trimesh
+    vertices = list(np.asarray(mesh.vertices, dtype=np.float64))
+    colors = list(np.asarray(mesh.visual.vertex_colors))
+    faces = np.asarray(mesh.faces, dtype=np.int64).copy()
+    incident = defaultdict(list)
+    for face_id, face in enumerate(faces):
+        for vertex in face:
+            incident[int(vertex)].append(face_id)
+    split_count = 0
+    for vertex, face_ids in incident.items():
+        groups = []
+        for face_id in face_ids:
+            neighbors, ids = set(faces[face_id]) - {vertex}, [face_id]
+            for group in [group for group in groups if group[0] & neighbors]:
+                neighbors |= group[0]
+                ids += group[1]
+                groups.remove(group)
+            groups.append((neighbors, ids))
+        for neighbors, ids in groups[1:]:
+            center = np.mean([vertices[n] for n in neighbors], axis=0)
+            replacement = len(vertices)
+            vertices.append(vertices[vertex] + 0.05 * (center - vertices[vertex]))
+            colors.append(colors[vertex])
+            for face_id in ids:
+                faces[face_id, faces[face_id] == vertex] = replacement
+            split_count += 1
+    result = trimesh.Trimesh(vertices=np.asarray(vertices), faces=faces, process=False)
+    result.visual.vertex_colors = np.asarray(colors, dtype=np.uint8)
+    return result, split_count
+
+
+def untangle_camera_projection(vertices, faces, camera, rounds=100):
+    """Smooth projected folds while preserving each vertex's depth."""
+    depth = camera[2] - vertices[:, 2:]
+    if np.any(depth <= 0):
+        raise ValueError("camera rays closing needs all vertices in front of the camera")
+    projected = (vertices[:, :2] - camera[:2]) / depth
+    edges = np.concatenate((faces[:, [0, 1]], faces[:, [1, 2]], faces[:, [2, 0]]))
+    edges = np.concatenate((edges, edges[:, ::-1]))
+    sign = None
+    remaining = 0
+    for _ in range(rounds + 1):
+        a = projected[faces[:, 1]] - projected[faces[:, 0]]
+        b = projected[faces[:, 2]] - projected[faces[:, 0]]
+        area = a[:, 0] * b[:, 1] - a[:, 1] * b[:, 0]
+        if sign is None:
+            sign = np.sign(np.median(area))
+            if sign == 0:
+                raise ValueError("cannot determine projected mesh orientation")
+        bad = np.unique(faces[area * sign <= 0])
+        remaining = len(bad)
+        if not remaining:
+            break
+        total = np.zeros_like(projected)
+        np.add.at(total, edges[:, 0], projected[edges[:, 1]])
+        degrees = np.bincount(edges[:, 0], minlength=len(projected))
+        projected[bad] = total[bad] / degrees[bad, None]
+    return np.column_stack((camera[:2] + projected * depth, vertices[:, 2])), remaining
+
+
+def camera_rays_close_mesh(mesh, back_plane_offset=DEFAULT_CAMERA_RAY_DEPTH):
+    """Build a flat rear surface along camera rays and stitch the boundary."""
+    import trimesh
+    from geometry import CAMERA_POSITION
+    if not math.isfinite(back_plane_offset) or back_plane_offset <= 0:
+        raise ValueError("camera_ray_depth must be positive and finite")
+    started = time.perf_counter()
+    mesh, split_count = split_bowtie_vertices(mesh)
+    vertices = np.asarray(mesh.vertices, dtype=np.float64)
+    faces = np.asarray(mesh.faces, dtype=np.int64)
+    camera = np.asarray(CAMERA_POSITION, dtype=np.float64)
+    vertices, remaining = untangle_camera_projection(vertices, faces, camera)
+    if remaining:
+        print(f"Camera rays closing: warning, {remaining:,} folded vertices remain", flush=True)
+    back_z = vertices[:, 2].min() - back_plane_offset * np.ptp(vertices, axis=0).max()
+    scale = (back_z - camera[2]) / (vertices[:, 2] - camera[2])
+    back = camera + scale[:, None] * (vertices - camera)
+    _, inverse, counts = np.unique(np.sort(mesh.edges, axis=1), axis=0,
+                                   return_inverse=True, return_counts=True)
+    if np.any(counts > 2):
+        raise ValueError("mesh has non-manifold edges; cannot close along camera rays")
+    boundary = np.asarray(mesh.edges)[counts[inverse] == 1]
+    n = len(vertices)
+    a, b = boundary[:, 0], boundary[:, 1]
+    sides = np.empty((len(boundary) * 2, 3), dtype=np.int64)
+    sides[0::2] = np.column_stack((b, a, a + n))
+    sides[1::2] = np.column_stack((b, a + n, b + n))
+    positions = np.vstack((vertices, back))
+    triangles = np.vstack((faces, faces[:, ::-1] + n, sides))
+    t = positions[triangles]
+    if np.einsum("ij,ij->i", t[:, 0], np.cross(t[:, 1], t[:, 2])).sum() < 0:
+        triangles = triangles[:, ::-1]
+    result = trimesh.Trimesh(vertices=positions, faces=triangles, process=False)
+    result.visual.vertex_colors = np.tile(mesh.visual.vertex_colors, (2, 1))
+    _, edge_counts = np.unique(result.edges_sorted, axis=0, return_counts=True)
+    boundary_count = int(np.count_nonzero(edge_counts == 1))
+    nonmanifold_count = int(np.count_nonzero(edge_counts > 2))
+    print(f"Camera rays closing: back plane z={back_z:.6g} | "
+          f"split fan vertices={split_count:,} | "
+          f"vertices={len(result.vertices):,} faces={len(result.faces):,} | "
+          f"boundary edges={boundary_count:,} non-manifold edges={nonmanifold_count:,} "
+          f"watertight={result.is_watertight} | "
+          f"{time.perf_counter() - started:.2f}s", flush=True)
+    if boundary_count or nonmanifold_count or not result.is_watertight:
+        raise ValueError("camera rays closing produced an open or non-manifold mesh")
+    return result
 
 
 def collect_images(value, skip_generated_files=True):
@@ -515,7 +668,8 @@ def predict_onnx(rgb, brnet_image, checkpoint_path, force_cpu=False):
 
 def infer(checkpoint_path, image_path, output=None, usingbrnet=True,
           bilateral=True, resolution=-1, mesh_types=("glb",), reduce=0.0,
-          showmask=False, onnx=False, output_tag="", onnxcpu=False):
+          showmask=False, onnx=False, output_tag="", onnxcpu=False,
+          camera_ray_depth=DEFAULT_CAMERA_RAY_DEPTH, watertight=True):
     # Keep the training camera FOV; intrinsics scale with the chosen square size.
     with Image.open(image_path) as image:
         image = image.convert("RGB")
@@ -584,6 +738,9 @@ def infer(checkpoint_path, image_path, output=None, usingbrnet=True,
         raise InsufficientForegroundError("no triangles remain after mesh filtering")
     # Simplification creates new vertices, so sample their RGB after reducing.
     color_vertices_from_rgb(mesh, rgb, transform, FOV)
+    mesh = filter_mesh_by_area(mesh, AREA_FILTER_TAU)
+    if watertight:
+        mesh = camera_rays_close_mesh(mesh, camera_ray_depth)
     output_dir = Path(output) if output is not None else image_path.parent
     if output_dir.exists() and not output_dir.is_dir():
         raise ValueError(f"output must be a directory: {output_dir}")
@@ -599,6 +756,11 @@ def infer(checkpoint_path, image_path, output=None, usingbrnet=True,
     variant += (".brnet" if usingbrnet else "") + (".bilateral" if bilateral else "")
     if reduce:
         variant += ".reduce" + f"{reduce:g}".replace(".", "p")
+    variant += ".area" + f"{AREA_FILTER_TAU:g}".replace(".", "p")
+    if watertight:
+        variant += ".rays" + f"{camera_ray_depth:g}".replace(".", "p")
+    else:
+        variant += ".nonwatertight"
     base = output_dir / (image_path.stem + "." + checkpoint_path.stem + variant + ".inferred")
     if usingbrnet and showmask:
         mask_path = Path(str(base) + ".mask.png")
@@ -642,6 +804,7 @@ def main():
                         default=True,
                         help="skip inferdepthnet preview JPGs and mask PNGs (default: True)")
     parser.add_argument("-o", "--output", type=Path, help="output directory (default: JPG directory)")
+    parser.set_defaults(camera_ray_depth=DEFAULT_CAMERA_RAY_DEPTH)
     args = parser.parse_args()
     if sum((args.onnx, args.onnxcpu, args.onnxcuda)) > 1:
         parser.error("onnx, onnxcpu, and onnxcuda cannot be enabled together")
@@ -657,7 +820,10 @@ def main():
         if not isinstance(config.get("pathstr"), str) or not config["pathstr"].strip():
             parser.error("JSON configuration requires a nonempty 'pathstr' string")
         allowed = {"pathstr", "epoch", "resolution", "usingbrnet", "showmask",
-                   "onnx", "onnxcpu", "onnxcuda", "skip_generated_files", "output"}
+                   "onnx", "onnxcpu", "onnxcuda", "skip_generated_files", "output",
+                   "camera_ray_depth"}
+        if "solidify_thickness" in config:
+            parser.error("solidify_thickness was replaced by camera_ray_depth")
         unknown = set(config) - allowed
         if unknown:
             parser.error(f"unknown JSON fields: {', '.join(sorted(unknown))}")
@@ -670,6 +836,10 @@ def main():
                 parser.error(f"JSON field '{key}' must be true or false")
         if "output" in config and config["output"] is not None and not isinstance(config["output"], str):
             parser.error("JSON field 'output' must be a path string or null")
+        if "camera_ray_depth" in config:
+            value = config["camera_ray_depth"]
+            if type(value) not in (int, float) or not math.isfinite(value) or value <= 0:
+                parser.error("camera_ray_depth must be a finite positive number")
         args.image = config["pathstr"]
         for key in allowed - {"pathstr", "output"}:
             if key in config:
@@ -714,19 +884,20 @@ def main():
             print("\n" + "=" * 72, flush=True)
             print(f"\033[31mImage {index:,}/{len(images):,}\033[0m: {image_path} | "
                   f"type={';'.join(options['mesh_types'])} | reduce={options['reduce']:g}% | "
-                  f"bilateral={options['bilateral']}", flush=True)
+                  f"bilateral={options['bilateral']} | watertight={options['watertight']}", flush=True)
             print("=" * 72, flush=True)
             try:
                 config = effective_config(
                     image_path, options, checkpoint=checkpoint, resolution=args.resolution,
                     usingbrnet=args.usingbrnet, onnx=args.onnx,
-                    onnxcpu=args.onnxcpu, showmask=args.showmask)
+                    onnxcpu=args.onnxcpu, showmask=args.showmask,
+                    camera_ray_depth=args.camera_ray_depth)
                 config_bytes = json.dumps(config, sort_keys=True, separators=(",", ":")).encode("utf-8")
                 output_tag = ".cfg" + hashlib.sha256(config_bytes).hexdigest()[:10]
                 infer(checkpoint, image_path, args.output, args.usingbrnet,
                       options["bilateral"], args.resolution, options["mesh_types"],
                       options["reduce"], args.showmask, args.onnx, output_tag,
-                      args.onnxcpu)
+                      args.onnxcpu, args.camera_ray_depth, options["watertight"])
                 succeeded += 1
             except InsufficientForegroundError as exc:
                 skipped += 1

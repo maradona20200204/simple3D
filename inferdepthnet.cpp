@@ -1,5 +1,8 @@
 // C++17 ONNX-based implementation. The Python .pth path and CUDA provider
 // require separate validation before claiming complete parity.
+// Build from this directory in PowerShell with the installed MinGW toolchain:
+// g++ .\inferdepthnet.cpp -o .\inferdepthnet.exe -std=c++17 -O2 -lopencv_imgcodecs455 -lopencv_imgproc455 -lopencv_core455 -lonnxruntime -l:onnxruntime.dll
+// At runtime, use ONNX Runtime DLLs matching the headers used for this build.
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -7,6 +10,9 @@
 #include <fstream>
 #include <iostream>
 #include <map>
+#include <unordered_map>
+#include <unordered_set>
+#include <chrono>
 #include <iomanip>
 #include <numeric>
 #include <set>
@@ -29,6 +35,7 @@ using json = nlohmann::json;
 struct Options {
     std::string pathstr;
     int epoch = -1, resolution = -1;
+    double camera_ray_depth = 0.05;
     bool usingbrnet = true, showmask = false, onnx = false, onnxcpu = false;
     bool onnxcuda = false, skip_generated_files = true;
     std::string output;
@@ -38,6 +45,7 @@ struct Entry {
     std::vector<std::string> mesh_types{"glb"};
     double reduce = 0;
     bool bilateral = true;
+    bool watertight = true;
 };
 struct ScanResult {
     size_t files = 0, valid_images = 0;
@@ -106,6 +114,8 @@ static Entry parse_entry(std::string raw) {
             std::string kind;
             if (part == "bilateral" || part == "nonbilateral") {
                 kind = "bilateral"; entry.bilateral = part == "bilateral";
+            } else if (part == "watertight" || part == "nonwatertight") {
+                kind = "watertight"; entry.watertight = part == "watertight";
             } else if (part == "glb" || part == "stl" || part == "obj" ||
                        part.find(';') != std::string::npos) {
                 kind = "mesh_types"; entry.mesh_types.clear();
@@ -143,7 +153,10 @@ static void parse_json(Options& opts, const fs::path& filename) {
     if (!j.is_object()) throw std::runtime_error("JSON configuration must be an object");
     static const std::set<std::string> allowed = {
         "pathstr","epoch","resolution","usingbrnet","showmask","onnx",
-        "onnxcpu","onnxcuda","skip_generated_files","output"};
+        "onnxcpu","onnxcuda","skip_generated_files","output","camera_ray_depth"};
+    for (auto it = j.begin(); it != j.end(); ++it)
+        if (it.key() == "solidify_thickness")
+            throw std::runtime_error("solidify_thickness was replaced by camera_ray_depth");
     for (auto it = j.begin(); it != j.end(); ++it)
         if (!allowed.count(it.key())) throw std::runtime_error("unknown JSON field: " + it.key());
     if (!j.contains("pathstr") || !j["pathstr"].is_string() ||
@@ -169,6 +182,13 @@ static void parse_json(Options& opts, const fs::path& filename) {
     if (j.contains("output") && !j["output"].is_null()) {
         if (!j["output"].is_string()) throw std::runtime_error("output must be a path string or null");
         opts.output = j["output"].get<std::string>();
+    }
+    if (j.contains("camera_ray_depth")) {
+        if (!j["camera_ray_depth"].is_number())
+            throw std::runtime_error("camera_ray_depth must be a positive finite number");
+        opts.camera_ray_depth = j["camera_ray_depth"].get<double>();
+        if (!std::isfinite(opts.camera_ray_depth) || opts.camera_ray_depth <= 0)
+            throw std::runtime_error("camera_ray_depth must be a positive finite number");
     }
 }
 static Options parse_args(int argc, char** argv) {
@@ -730,6 +750,223 @@ static void color_vertices(Mesh& mesh, const cv::Mat& rgb) {
         v.color[3]=255;
     }
 }
+struct DisjointSet {
+    std::vector<int> parent, size;
+    explicit DisjointSet(size_t n):parent(n),size(n,1){std::iota(parent.begin(),parent.end(),0);}
+    int find(int x){while(parent[x]!=x){parent[x]=parent[parent[x]];x=parent[x];}return x;}
+    void join(int a,int b){a=find(a);b=find(b);if(a==b)return;
+        if(size[a]<size[b])std::swap(a,b);parent[b]=a;size[a]+=size[b];}
+};
+static uint64_t edge_key(int a,int b) {
+    if(a>b)std::swap(a,b);
+    return (uint64_t(uint32_t(a))<<32)|uint32_t(b);
+}
+static void filter_mesh_by_area(Mesh& mesh,double tau=0.001) {
+    const auto started=std::chrono::steady_clock::now();
+    std::set<std::array<int,3>> seen;
+    std::vector<Face> clean;
+    clean.reserve(mesh.faces.size());
+    for(auto f:mesh.faces) {
+        if(f.a==f.b||f.b==f.c||f.c==f.a)continue;
+        const auto& a=mesh.vertices[f.a].p;
+        const auto& b=mesh.vertices[f.b].p;
+        const auto& c=mesh.vertices[f.c].p;
+        if(cv::norm((b-a).cross(c-a))<=1e-15)continue;
+        std::array<int,3> key{f.a,f.b,f.c};std::sort(key.begin(),key.end());
+        if(seen.insert(key).second)clean.push_back(f);
+    }
+    mesh.faces.swap(clean);compact_mesh(mesh);
+    if(mesh.faces.empty())throw std::runtime_error("no triangles remain after mesh cleanup");
+    DisjointSet groups(mesh.faces.size());
+    std::unordered_map<uint64_t,int> owner;
+    owner.reserve(mesh.faces.size()*2);
+    for(size_t i=0;i<mesh.faces.size();++i) {
+        auto f=mesh.faces[i];
+        for(auto [a,b]:{std::pair{f.a,f.b},std::pair{f.b,f.c},std::pair{f.c,f.a}}) {
+            auto [it,inserted]=owner.emplace(edge_key(a,b),int(i));
+            if(!inserted)groups.join(int(i),it->second);
+        }
+    }
+    std::unordered_map<int,double> areas;
+    for(size_t i=0;i<mesh.faces.size();++i) {
+        auto f=mesh.faces[i];
+        const auto& a=mesh.vertices[f.a].p;
+        const auto& b=mesh.vertices[f.b].p;
+        const auto& c=mesh.vertices[f.c].p;
+        areas[groups.find(int(i))]+=0.5*cv::norm((b-a).cross(c-a));
+    }
+    const size_t before_components=areas.size(),before_vertices=mesh.vertices.size(),
+                 before_faces=mesh.faces.size();
+    double largest=0;for(const auto& [id,area]:areas)largest=std::max(largest,area);
+    std::vector<Face> kept;kept.reserve(mesh.faces.size());
+    std::set<int> kept_components;
+    for(size_t i=0;i<mesh.faces.size();++i) {
+        int id=groups.find(int(i));
+        if(areas[id]>=largest*tau){kept.push_back(mesh.faces[i]);kept_components.insert(id);}
+    }
+    mesh.faces.swap(kept);compact_mesh(mesh);
+    auto seconds=std::chrono::duration<double>(std::chrono::steady_clock::now()-started).count();
+    std::cout<<"Area filter (tau="<<tau<<"): components/vertices/faces "
+             <<before_components<<"/"<<before_vertices<<"/"<<before_faces<<" -> "
+             <<kept_components.size()<<"/"<<mesh.vertices.size()<<"/"<<mesh.faces.size()
+             <<" | "<<seconds<<"s\n";
+}
+static size_t split_bowtie_vertices(Mesh& mesh) {
+    const size_t original=mesh.vertices.size();
+    std::vector<std::vector<int>> incident(original);
+    for(size_t i=0;i<mesh.faces.size();++i)
+        for(int v:{mesh.faces[i].a,mesh.faces[i].b,mesh.faces[i].c})incident[v].push_back(int(i));
+    size_t splits=0;
+    for(size_t vertex=0;vertex<original;++vertex) {
+        const auto& ids=incident[vertex];
+        if(ids.size()<2)continue;
+        DisjointSet fans(ids.size());
+        std::unordered_map<int,int> neighbor_owner;
+        for(size_t local=0;local<ids.size();++local) {
+            auto f=mesh.faces[ids[local]];
+            for(int other:{f.a,f.b,f.c})if(other!=int(vertex)) {
+                auto [it,added]=neighbor_owner.emplace(other,int(local));
+                if(!added)fans.join(int(local),it->second);
+            }
+        }
+        std::map<int,std::vector<int>> groups;
+        for(size_t local=0;local<ids.size();++local)
+            groups[fans.find(int(local))].push_back(ids[local]);
+        bool first=true;
+        for(const auto& [root,faces]:groups) {
+            if(first){first=false;continue;}
+            std::set<int> neighbors;
+            for(int face_id:faces) {
+                auto f=mesh.faces[face_id];
+                for(int other:{f.a,f.b,f.c})if(other!=int(vertex))neighbors.insert(other);
+            }
+            cv::Vec3d center(0,0,0);
+            for(int other:neighbors)center+=mesh.vertices[other].p;
+            center/=double(neighbors.size());
+            Vertex duplicate=mesh.vertices[vertex];
+            duplicate.p+=0.05*(center-duplicate.p);
+            int replacement=int(mesh.vertices.size());mesh.vertices.push_back(duplicate);
+            for(int face_id:faces) {
+                auto& f=mesh.faces[face_id];
+                if(f.a==int(vertex))f.a=replacement;
+                if(f.b==int(vertex))f.b=replacement;
+                if(f.c==int(vertex))f.c=replacement;
+            }
+            ++splits;
+        }
+    }
+    return splits;
+}
+static size_t untangle_camera_projection(Mesh& mesh) {
+    const size_t n=mesh.vertices.size();
+    std::vector<cv::Vec2d> q(n);
+    std::vector<double> depth(n);
+    for(size_t i=0;i<n;++i) {
+        depth[i]=4-mesh.vertices[i].p[2];
+        if(depth[i]<=0)throw std::runtime_error("camera rays closing needs all vertices in front of camera");
+        q[i]=cv::Vec2d(mesh.vertices[i].p[0]/depth[i],mesh.vertices[i].p[1]/depth[i]);
+    }
+    std::vector<std::vector<int>> neighbors(n);
+    for(auto f:mesh.faces)
+        for(auto [a,b]:{std::pair{f.a,f.b},std::pair{f.b,f.c},std::pair{f.c,f.a}}){
+            neighbors[a].push_back(b);neighbors[b].push_back(a);
+        }
+    double sign=0;size_t remaining=0;
+    for(int round=0;round<=100;++round) {
+        std::vector<double> areas;areas.reserve(mesh.faces.size());
+        for(auto f:mesh.faces) {
+            auto a=q[f.b]-q[f.a],b=q[f.c]-q[f.a];
+            areas.push_back(a[0]*b[1]-a[1]*b[0]);
+        }
+        if(round==0) {
+            double middle=median(areas);
+            sign=(middle>0?1:(middle<0?-1:0));
+            if(!sign)throw std::runtime_error("cannot determine projected mesh orientation");
+        }
+        std::vector<bool> bad(n,false);
+        remaining=0;
+        for(size_t i=0;i<areas.size();++i)if(areas[i]*sign<=0) {
+            auto f=mesh.faces[i];bad[f.a]=bad[f.b]=bad[f.c]=true;
+        }
+        for(bool flag:bad)if(flag)++remaining;
+        if(!remaining)break;
+        std::vector<cv::Vec2d> next=q;
+        for(size_t i=0;i<n;++i)if(bad[i]) {
+            cv::Vec2d sum(0,0);
+            for(int other:neighbors[i])sum+=q[other];
+            if(!neighbors[i].empty())next[i]=sum/double(neighbors[i].size());
+        }
+        q.swap(next);
+    }
+    for(size_t i=0;i<n;++i) {
+        mesh.vertices[i].p[0]=q[i][0]*depth[i];
+        mesh.vertices[i].p[1]=q[i][1]*depth[i];
+    }
+    return remaining;
+}
+static void camera_rays_close_mesh(Mesh& mesh,double back_plane_offset) {
+    const auto started=std::chrono::steady_clock::now();
+    if(!std::isfinite(back_plane_offset)||back_plane_offset<=0)
+        throw std::runtime_error("camera_ray_depth must be positive and finite");
+    size_t splits=split_bowtie_vertices(mesh);
+    size_t folds=untangle_camera_projection(mesh);
+    if(folds)std::cout<<"Camera rays closing: warning, "<<folds<<" folded vertices remain\n";
+    cv::Vec3d lower=mesh.vertices.front().p,upper=lower;
+    for(const auto& v:mesh.vertices)
+        for(int axis=0;axis<3;++axis){lower[axis]=std::min(lower[axis],v.p[axis]);
+            upper[axis]=std::max(upper[axis],v.p[axis]);}
+    double span=std::max({upper[0]-lower[0],upper[1]-lower[1],upper[2]-lower[2]});
+    double back_z=lower[2]-back_plane_offset*span;
+    const int n=int(mesh.vertices.size());
+    std::vector<std::pair<int,int>> oriented;
+    oriented.reserve(mesh.faces.size()*3);
+    std::unordered_map<uint64_t,int> counts;
+    counts.reserve(mesh.faces.size()*2);
+    for(auto f:mesh.faces)
+        for(auto [a,b]:{std::pair{f.a,f.b},std::pair{f.b,f.c},std::pair{f.c,f.a}}){
+            oriented.emplace_back(a,b);++counts[edge_key(a,b)];
+        }
+    for(const auto& [key,count]:counts)if(count>2)
+        throw std::runtime_error("mesh has non-manifold edges; cannot close along camera rays");
+    Mesh closed;closed.vertices=mesh.vertices;
+    closed.vertices.reserve(size_t(n)*2);
+    for(int i=0;i<n;++i) {
+        Vertex back=mesh.vertices[i];
+        double scale=(back_z-4)/(back.p[2]-4);
+        back.p=cv::Vec3d(0,0,4)+scale*(back.p-cv::Vec3d(0,0,4));
+        closed.vertices.push_back(back);
+    }
+    closed.faces.reserve(mesh.faces.size()*2+oriented.size()/2);
+    for(auto f:mesh.faces)closed.faces.push_back(f);
+    for(auto f:mesh.faces)closed.faces.push_back({f.c+n,f.b+n,f.a+n});
+    for(auto [a,b]:oriented)if(counts[edge_key(a,b)]==1) {
+        closed.faces.push_back({b,a,a+n});
+        closed.faces.push_back({b,a+n,b+n});
+    }
+    double volume6=0;
+    for(auto f:closed.faces){auto a=closed.vertices[f.a].p,b=closed.vertices[f.b].p,c=closed.vertices[f.c].p;
+        volume6+=a.dot(b.cross(c));}
+    if(volume6<0)for(auto& f:closed.faces)std::swap(f.b,f.c);
+    std::vector<uint64_t> keys;keys.reserve(closed.faces.size()*3);
+    for(auto f:closed.faces)
+        for(auto [a,b]:{std::pair{f.a,f.b},std::pair{f.b,f.c},std::pair{f.c,f.a}})
+            keys.push_back(edge_key(a,b));
+    std::sort(keys.begin(),keys.end());
+    size_t boundary=0,nonmanifold=0;
+    for(size_t i=0;i<keys.size();) {
+        size_t j=i+1;while(j<keys.size()&&keys[j]==keys[i])++j;
+        if(j-i==1)++boundary;else if(j-i>2)++nonmanifold;
+        i=j;
+    }
+    auto seconds=std::chrono::duration<double>(std::chrono::steady_clock::now()-started).count();
+    std::cout<<"Camera rays closing: back plane z="<<back_z
+             <<" | split fan vertices="<<splits<<" | vertices="<<closed.vertices.size()
+             <<" faces="<<closed.faces.size()<<" | boundary edges="<<boundary
+             <<" non-manifold edges="<<nonmanifold<<" watertight="
+             <<(boundary==0&&nonmanifold==0?"True":"False")<<" | "<<seconds<<"s\n";
+    if(boundary||nonmanifold)throw std::runtime_error("camera rays closing produced an open or non-manifold mesh");
+    mesh=std::move(closed);
+}
 static void save_obj(const Mesh& mesh, const fs::path& path) {
     std::ofstream out(path);
     if (!out) throw std::runtime_error("cannot write " + path.string());
@@ -893,12 +1130,13 @@ static std::string config_tag(const Entry& entry,const Options& opts,int epoch) 
                    [](unsigned char c){return char(std::tolower(c));});
     json config={
        {"file",absolute},{"mesh_types",entry.mesh_types},{"reduce",entry.reduce},
-       {"bilateral",entry.bilateral},
+       {"bilateral",entry.bilateral},{"watertight",entry.watertight},
        {"checkpoint","pretrained_small_epoch"+std::to_string(epoch)},
        {"resolution",opts.resolution},{"usingbrnet",opts.usingbrnet},
        {"onnx",opts.onnx||opts.onnxcpu||opts.onnxcuda},
        {"onnxcpu",opts.onnxcpu},{"showmask",opts.showmask}
     };
+    if(entry.watertight)config["camera_ray_depth"]=opts.camera_ray_depth;
     std::sort(config["mesh_types"].begin(),config["mesh_types"].end());
     return ".cfg"+short_hash(config.dump());
 }
@@ -920,6 +1158,12 @@ static std::string variant_name(const Options& opts,const Entry& entry,
         std::replace(number.begin(),number.end(),'.','p');
         variant+=".reduce"+number;
     }
+    variant+=".area0p001";
+    if(entry.watertight) {
+        std::ostringstream s;s<<opts.camera_ray_depth;
+        auto number=s.str();std::replace(number.begin(),number.end(),'.','p');
+        variant+=".rays"+number;
+    } else variant+=".nonwatertight";
     return variant;
 }
 static void process_entry(OnnxModels& models,const Options& opts,
@@ -967,6 +1211,8 @@ static void process_entry(OnnxModels& models,const Options& opts,
     if(mesh.faces.empty())throw std::runtime_error("no triangles remain after filtering");
     cv::Mat rgb=pillow_resize(original,size,size,true);
     color_vertices(mesh,rgb);
+    filter_mesh_by_area(mesh);
+    if(entry.watertight)camera_rays_close_mesh(mesh,opts.camera_ray_depth);
     std::cout << "Exporting outputs..." << std::endl;
     fs::path output=opts.output.empty()?entry.path.parent_path():fs::u8path(opts.output);
     if(output.empty())output=".";
@@ -1020,7 +1266,8 @@ int main(int argc, char** argv) {
                 for(size_t j=0;j<scan.unique[i].mesh_types.size();++j)
                     std::cout<<(j?";":"")<<scan.unique[i].mesh_types[j];
                 std::cout<<" | reduce="<<scan.unique[i].reduce
-                         <<"% | bilateral="<<(scan.unique[i].bilateral?"True":"False")<<"\n"
+                         <<"% | bilateral="<<(scan.unique[i].bilateral?"True":"False")
+                         <<" | watertight="<<(scan.unique[i].watertight?"True":"False")<<"\n"
                          <<"========================================================================\n";
                 process_entry(models,options,scan.unique[i],epoch);
                 ++succeeded;

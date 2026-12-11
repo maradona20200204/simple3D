@@ -37,12 +37,15 @@ Requires Python 3, `numpy`, `Pillow`, `torch`, `torchvision`, `transformers`, `t
 python3 inferdepthnet.py "test/dinosaur.png[glb;obj;stl]#test/strongman.png[glb]"
 python3 inferdepthnet.py "test" --epoch -1 --resolution -1
 python3 inferdepthnet.py "test/dinosaur.png[glb]" --showmask -o output
+python3 inferdepthnet.py "test/dinosaur.png[glb|nonwatertight]"
 python3 inferdepthnet.py "test" --no-skip-generated-files
 ```
 
-输入项用 `#` 分隔，可为图像或文件夹；文件夹会递归扫描。每项末尾可附 `[格式|减面百分比|bilateral]`，顺序不限，例如 `[obj;stl|70|nonbilateral]`。默认导出 GLB、不减面、启用双边平滑。`25` 和 `25%` 均表示减少约 25% 的三角面。
+输入项用 `#` 分隔，可为图像或文件夹；文件夹会递归扫描。每项末尾可附 `[格式|减面百分比|bilateral|watertight]`，顺序不限，例如 `[obj;stl|70|nonbilateral|nonwatertight]`。Python 和 C++ 版默认导出 GLB、不减面、启用双边平滑，并用 Camera rays closing 生成封闭网格。写 `[nonwatertight]` 可跳过封闭化，保留开放的可见曲面。`25` 和 `25%` 均表示减少约 25% 的三角面。
 
-Separate image or directory entries with `#`; directories are scanned recursively. An entry may end in `[formats|reduction percentage|bilateral]`, in any order, for example `[obj;stl|70|nonbilateral]`. Defaults are GLB output, no reduction, and bilateral smoothing. Both `25` and `25%` request roughly 25% fewer triangles.
+Separate image or directory entries with `#`; directories are scanned recursively. An entry may end in `[formats|reduction percentage|bilateral|watertight]`, in any order, for example `[obj;stl|70|nonbilateral|nonwatertight]`. Both the Python and C++ versions default to GLB output, no reduction, bilateral smoothing, and a closed mesh made with Camera rays closing. Add `[nonwatertight]` to skip closure and retain the open visible surface. Both `25` and `25%` request roughly 25% fewer triangles.
+
+封闭化生成的是几何背面，不是真实不可见面的重建；`watertight=True` 也不能保证没有自相交。 / Closure creates a geometric back surface, not a reconstruction of the true unseen surface; `watertight=True` does not guarantee freedom from self-intersections.
 
 - `--epoch -1`：选择编号最大的 small checkpoint；也可指定正整数 epoch。 / Select the highest numbered small checkpoint, or specify a positive epoch.
 - `--resolution -1`：按图像最长边选择最接近的 256、512 或 1024；也可显式指定。 / Pick the closest of 256, 512, or 1024 from the input's longest side, or specify one.
@@ -64,6 +67,7 @@ The positional argument may also be a `.json` filename. Its top level must be an
 ```json
 {
   "pathstr": "test/dinosaur.png[glb;obj|25%]",
+  "camera_ray_depth": 0.05,
   "resolution": 512,
   "epoch": -1,
   "usingbrnet": true,
@@ -80,17 +84,47 @@ The positional argument may also be a `.json` filename. Its top level must be an
 python3 inferdepthnet.py .\inferdepthnet.example.json
 ```
 
-支持 `pathstr`、`resolution`、`epoch`、`usingbrnet`、`showmask`、`onnx`、`onnxcpu`、`onnxcuda`、`skip_generated_files` 和 `output`。`output` 为目录字符串或 `null`。三个 ONNX 字段最多一个为 `true`。JSON 无法读取、缺少 `pathstr`、类型错误或开关冲突时，程序报告参数错误并退出。
+支持 `pathstr`、`resolution`、`epoch`、`usingbrnet`、`showmask`、`onnx`、`onnxcpu`、`onnxcuda`、`skip_generated_files`、`camera_ray_depth` 和 `output`。`camera_ray_depth` 是背面平面到可见曲面最深点的距离与模型包围盒最大边长之比，默认 `0.05`，须为正数；`[nonwatertight]` 时不使用它。旧字段 `solidify_thickness` 已停用。`output` 为目录字符串或 `null`。三个 ONNX 字段最多一个为 `true`。JSON 无法读取、缺少 `pathstr`、类型错误或开关冲突时，程序报告参数错误并退出。
 
-Supported fields are `pathstr`, `resolution`, `epoch`, `usingbrnet`, `showmask`, `onnx`, `onnxcpu`, `onnxcuda`, `skip_generated_files`, and `output`. Set `output` to a directory string or `null`. At most one ONNX field may be `true`. The program reports an argument error and exits for unreadable JSON, a missing `pathstr`, an invalid type, or conflicting switches.
+Supported fields are `pathstr`, `resolution`, `epoch`, `usingbrnet`, `showmask`, `onnx`, `onnxcpu`, `onnxcuda`, `skip_generated_files`, `camera_ray_depth`, and `output`. `camera_ray_depth` is the distance from the deepest visible point to the flat back plane, relative to the largest bounding-box extent. It defaults to `0.05`, must be positive, and is ignored with `[nonwatertight]`. The old `solidify_thickness` field is no longer accepted. Set `output` to a directory string or `null`. At most one ONNX field may be `true`. The program reports an argument error and exits for unreadable JSON, a missing `pathstr`, an invalid type, or conflicting switches.
 
 启动后会打印扫描统计。不存在、非图像或无法读取的文件会跳过；单张图推理失败会打印 traceback 并继续下一张；有效前景点不足三个时会跳过该图。
 
 After startup, the program prints scan statistics. It skips missing, non-image, or unreadable files. A per-image failure prints a traceback and processing continues; an image with fewer than three valid foreground points is skipped.
 
+## 封闭曲面与自相交 / Closed surfaces and self-intersections
+
+默认的 `[watertight]` 在 Python 和 C++ 中均使用 **Camera rays closing**：按三角面实际面积过滤小连通分量（阈值为最大分量面积的 `0.001`），拆开仅在顶点接触的面扇，平滑从相机看发生翻折的三角面；随后沿相机射线复制可见曲面到平面背面，连接所有边界边，并调整面朝向。它不再沿顶点法向执行 Solidify，因此能避免法向加厚在褶皱和深度突变处造成的大量正反面交叉。普通输入如 `test/dinosaur.png[glb]` 即启用封闭化；`[nonwatertight]` 保留开放网格。
+
+Python and C++ use **Camera rays closing** by default. They remove small connected components by actual triangle area (threshold: `0.001` of the largest component), separate triangle fans touching only at a vertex, and smooth camera-view folds. They then copy the visible surface along camera rays to a flat back plane, stitch all boundary edges, and orient the faces. This replaces normal-offset Solidify, which caused many front/back crossings at creases and depth jumps. A plain entry such as `test/dinosaur.png[glb]` requests closure; `[nonwatertight]` retains the open mesh.
+
+**仍可能自相交。** 投影折叠、互相遮挡的分量或封边附近的几何仍可能造成相交；封闭性检查只验证边的拓扑，不检验全部三角面的空间相交。需要严格无自交实体时，应对导出网格进行完整的自交检测和修复；如果需要原始可见曲面，可使用 `[nonwatertight]`。 / **Self-intersections remain possible.** Projection folds, overlapping components, and boundary walls can still intersect. The watertight check concerns edge topology, not all triangle intersections. For a strictly intersection-free solid, run a full mesh intersection check and repair after export; use `[nonwatertight]` to retain the original visible surface.
+
+2026 年 12 月 11 日，对 `assets/test` 中 13 个 Camera rays closing GLB 各以固定种子随机抽取 5,000 个三角面，使用包围盒加速，从每个抽中面检查其与全网格中不共用顶点的候选面；下表的“穿越相交”是检出的三角面对数，“共面候选”单独列出，可能包含接触。 / On 11 December 2026, we sampled 5,000 triangles per GLB from the 13 Camera rays closing outputs in `assets/test`, using a fixed seed. A bounding-box index found candidate triangles elsewhere in each mesh that do not share vertices with the sampled face. Proper crossing pairs and coplanar candidates are reported separately; the latter may include mere contact.
+
+| GLB | 穿越相交 / Proper crossings | 共面候选 / Coplanar candidates |
+| --- | ---: | ---: |
+| angle90 | 0 | 0 |
+| d6c | 2 | 35 |
+| dinosaur | 0 | 0 |
+| girl | 3 | 5 |
+| guy | 1 | 17 |
+| im1 | 0 | 0 |
+| im2 | 1 | 14 |
+| im3 | 0 | 0 |
+| im4 | 1 | 4 |
+| im5 | 7 | 9 |
+| im6 | 0 | 0 |
+| strongman | 0 | 0 |
+| tyre | 0 | 5 |
+
+抽检发现 **6/13 个网格（46.2%）**至少有一对明确穿越相交，共 **15 对**；在 **940,442 对**通过包围盒筛选并实际测试的候选面中，占 **0.0016%**。另有 **89 对共面候选**。这些比例仅描述本次抽检：0 不代表全量无自交，候选面对比例也不是整个模型的自交概率。 / **6 of 13 meshes (46.2%)** had at least one proper crossing in this sample, totaling **15 pairs**. That is **0.0016%** of the **940,442 bounding-box candidate pairs actually tested**. There were also **89 coplanar candidates**. These are sample statistics: zero does not prove an intersection-free mesh, and the candidate-pair fraction is not a whole-mesh intersection probability.
+
 ## 1024×1024 速度与重建范围 / 1024×1024 speed and reconstruction scope
 
 2026 年 12 月 11 日在单张 NVIDIA RTX 3090 上实测。把同一张 `tyre.jpg` 用双三次插值放大为 1024×1024 PNG，分别输入两个程序。simple3D 使用 `inferdepthnet.cpp` 编译的 Windows 程序、ONNX Runtime CUDA、epoch 144、BiRefNet、双边平滑，导出 GLB 和 JPG，未减面。TripoSG 按 `TripoSG/steps.txt` 的命令运行，使用默认 50 个推理步、seed 42、guidance 7、无面数限制，导出 GLB。这里的 1024×1024 是**输入图像尺寸**；两套模型仍使用各自的内部预处理和网络尺寸。
+
+以下速度数字来自加入 Camera rays closing **之前**的版本，不包含当前默认封闭化的耗时。 / The speed figures below were measured **before** Camera rays closing was added and exclude the time for the current default closure step.
 
 Measured on 11 December 2026 with one NVIDIA RTX 3090. The same `tyre.jpg` was bicubic-resized to a 1024×1024 PNG for both programs. simple3D used the Windows build of `inferdepthnet.cpp`, ONNX Runtime CUDA, epoch 144, BiRefNet, bilateral smoothing, GLB and JPG output, and no face reduction. TripoSG followed `TripoSG/steps.txt` with its defaults of 50 inference steps, seed 42, guidance 7, no face limit, and GLB output. **1024×1024 refers to the input image**; each model still applies its own internal preprocessing and network sizes.
 
