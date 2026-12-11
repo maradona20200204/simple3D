@@ -10,3 +10,4 @@ scipy
 scikit-image
 numba
 fast-simplification
+onnxruntime
