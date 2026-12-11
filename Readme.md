@@ -4,15 +4,16 @@
 
 This directory contains inference code for the SdfNet small model, examples in `test/`, and a small checkpoint. Use Python 3; Blender is not required.
 
-## 计划 / Scheduled
+## 模型 / Model
 
 - 2026 年 12 月 11 日（星期五）上传模型到 Hugging Face。 / Upload the model to Hugging Face on Friday, 11 December 2026.
+https://huggingface.co/Claude1997/Simple3D
 
 ## 开发 / Development
 
-这是一个 vibe coding 项目。大部分工作使用 GPT-6 Sol（mild mode），较难的调试使用 GPT-6.2 Astra High。
+这是一个 vibe coding 项目。大部分工作使用 GPT-6 Sol（轻度推理），较难的调试使用 GPT-6.2 Astra High。
 
-This is a vibe coding project. Most work used GPT-6 Sol (mild mode); harder debugging used GPT-6.2 Astra High.
+This is a vibe coding project. Most work used GPT-6 Sol (Low Reasoning); harder debugging used GPT-6.2 Astra High.
 
 ## 文件 / Files
 
