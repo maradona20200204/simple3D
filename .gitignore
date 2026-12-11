@@ -6,3 +6,5 @@ checkpoints_depth_fullres/*.pth
 *.inferred.glb
 *.inferred.jpg
 *.inferred.mask.png
+*.exe
+assets/

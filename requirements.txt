@@ -11,3 +11,5 @@ scikit-image
 numba
 fast-simplification
 onnxruntime
+einops
+kornia
